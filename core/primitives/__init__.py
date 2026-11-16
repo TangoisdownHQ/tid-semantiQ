@@ -178,6 +178,17 @@ STACKS: Dict[str, Sequence[Primitive]] = {
         Rarity(),
         Fanout(attr="fport"),
     ),
+    # DTN / Bundle Protocol v7, read over a convergence layer or across the
+    # pcap-encapsulation bridge. A store-and-forward network is bursty by
+    # nature rather than periodic, so timing carries less here and rarity
+    # (a source endpoint id new to the network) carries the finding. Fanout
+    # over the destination catches one source bundling to many endpoints.
+    "dtn": (
+        Periodicity(direction=Direction.EGRESS),
+        Burstiness(),
+        Rarity(),
+        Fanout(attr="dest_eid"),
+    ),
 }
 
 

@@ -23,7 +23,8 @@ from typing import Dict, Optional
 from core.inspect import Inspector
 from core.model import Context, InspectionResult, Observation
 
-__all__ = ["CanFrame", "BleAdvertiser", "LoraReplay", "LoraDevice"]
+__all__ = ["CanFrame", "BleAdvertiser", "LoraReplay", "LoraDevice",
+           "DtnBundle"]
 
 
 class CanFrame(Inspector):
@@ -197,5 +198,46 @@ class LoraDevice(Inspector):
             notes=(
                 "LoRaWAN authenticates with a MIC this tool cannot verify "
                 "without keys; identity here is the cleartext address",
+            ),
+        )
+
+
+class DtnBundle(Inspector):
+    """A DTN (BPv7) bundle, classified for the novel-source rule.
+
+    The same provenance shape as the other unauthenticated broadcast domains:
+    the bundle header is cleartext and, without BPSec, nothing proves the
+    source endpoint id. The rule pairs this with `rarity.novel` to ask whether
+    the network has ever carried a bundle from this source before. Whether a
+    BPSec integrity/confidentiality block is present is recorded as context —
+    a bundle that carries one is authenticated end to end and far less
+    interesting than one that does not.
+    """
+
+    name = "rf.dtn_bundle"
+    kinds = ("dtn_bundle",)
+    requires_attrs = ("source_eid",)
+
+    def inspect(self, obs: Observation, ctx: Context) -> Optional[InspectionResult]:
+        category = "admin" if str(obs.attrs.get("admin_record")) == "1" else "data"
+        secured = str(obs.attrs.get("bpsec", "0")) == "1"
+        facts: Dict[str, str] = {
+            "source_eid": str(obs.attrs.get("source_eid", "?")),
+            "dest_eid": str(obs.attrs.get("dest_eid", "?")),
+            "blocks": str(obs.attrs.get("blocks", "")),
+            "bpsec": "present" if secured else "absent",
+            "lifetime_s": str(obs.attrs.get("lifetime_s", "?")),
+        }
+        return InspectionResult(
+            name=f"{self.name}.{category}",
+            score=0.55 if category == "admin" else 0.50,
+            facts=facts,
+            features={"bpsec": 1.0 if secured else 0.0},
+            occurrences=1,
+            loci=(obs.locus,) if obs.locus else (),
+            notes=(
+                "without BPSec the bundle header is unauthenticated, so the "
+                "source endpoint id is a claim, not a proof",
+                "not probed: bundles are read passively, none forwarded",
             ),
         )

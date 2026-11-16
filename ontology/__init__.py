@@ -14,6 +14,7 @@ from ontology.ble import BLE
 from ontology.can import CAN
 from ontology.dnp3 import DNP3
 from ontology.dns import DNS
+from ontology.dtn import DTN
 from ontology.http import HTTP
 from ontology.lorawan import LORAWAN
 from ontology.mavlink import MAVLINK
@@ -39,6 +40,9 @@ ONTOLOGIES: Dict[str, Ontology] = {
     CAN.domain: CAN,
     BLE.domain: BLE,
     LORAWAN.domain: LORAWAN,
+    # DTN bundles, carried over an IP convergence layer or wrapped by the
+    # pcap-encapsulation bridge (capture/bridge.py) when they arrived over RF.
+    DTN.domain: DTN,
 }
 
 

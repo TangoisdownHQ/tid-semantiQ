@@ -1009,6 +1009,46 @@ GLOSSARY: List[Term] = [
         see=["rarity / prevalence", "encrypted traffic"],
     ),
     Term(
+        "DTN / Bundle Protocol (BPv7, endpoint id)",
+        [r"\bDTN\b", r"Bundle Protocol", r"\bBPv7\b", r"\bbundle\b",
+         r"endpoint id", r"\beid\b", r"\bBPSec\b", r"dtn://", r"\bipn:"],
+        "Store-and-forward networking for links that are never up end to end; "
+        "a bundle is the unit, an endpoint id the address.",
+        "Delay/Disruption-Tolerant Networking moves data as self-contained "
+        "bundles that are stored at each hop and forwarded when the next link "
+        "comes up — built for deep space, sensor fields and anywhere a "
+        "continuous path cannot be assumed. Bundle Protocol v7 is the current "
+        "standard; a bundle names its source and destination by endpoint id "
+        "(dtn://… or ipn:…) in a cleartext header. Without BPSec — the "
+        "optional security layer — nothing authenticates that header, so a "
+        "bundle from a source the network has never carried is the provenance "
+        "signal, the same shape as every other unauthenticated protocol here. "
+        "The bytes arrive over a convergence layer: the terrestrial ones are "
+        "IP and captured directly, while RF-carried bundles reach the tool "
+        "through the pcap-encapsulation bridge after a separate radio "
+        "toolchain has recovered them.",
+        see=["rarity / prevalence", "pcap-encapsulation bridge"],
+    ),
+    Term(
+        "pcap-encapsulation bridge",
+        [r"encapsulation bridge", r"encapsulat", r"off[- ]air",
+         r"convergence layer", r"\bSDR\b"],
+        "Wraps frames another toolchain recovered off the air into a pcap "
+        "semantiQ reads — framing only, no demodulation.",
+        "Some frames arrive outside IP and outside anything a packet sniffer "
+        "can record: a LoRa payload demodulated off the air by a "
+        "software-defined radio, a DTN bundle pulled from a space link. The "
+        "demodulation is the hard part and needs a radio — this tool does not "
+        "attempt it. But once a separate toolchain has recovered the frames, "
+        "the bridge wraps each as a UDP datagram in an ordinary pcap, choosing "
+        "an encapsulation an existing reader already understands (Semtech "
+        "backhaul for LoRaWAN, one-bundle-per-datagram for DTN). The result is "
+        "that off-air traffic flows through the exact same report as its "
+        "captured-over-IP form, with no second analysis path and no invented "
+        "capture format.",
+        see=["LoRaWAN (frame counter)", "DTN / Bundle Protocol (BPv7, endpoint id)"],
+    ),
+    Term(
         "capture artefacts (snaplen, SPAN duplicates)",
         [r"\bsnaplen\b", r"CAPTURE ARTEFACTS", r"byte-identical",
          r"SPAN port", r"\btruncated\b", r"timestamp earlier",

@@ -137,6 +137,10 @@ def cmd_read(args: argparse.Namespace) -> int:
         from capture.lora import LoraSource
 
         sources.append(LoraSource(path, any_port=args.lorawan_any_port))
+    if args.dtn:
+        from capture.dtn import DtnSource
+
+        sources.append(DtnSource(path, any_port=args.dtn_any_port))
 
     # Content pass: opt-in, needs tshark. Implied by --keylog, since supplying
     # keys and getting no content analysis would be a silent no-op.
@@ -950,7 +954,7 @@ def _add_shared_flags(parser: argparse.ArgumentParser) -> None:
     parser.set_defaults(
         keylog=None, http=False, modbus=False, dnp3=False, mavlink=False,
         mavlink_any_port=False, can=False, ble=False, lorawan=False,
-        lorawan_any_port=False, limit=None,
+        lorawan_any_port=False, dtn=False, dtn_any_port=False, limit=None,
     )
 
 
@@ -1055,6 +1059,18 @@ def main(argv=None) -> int:
         action="store_true",
         help="try every UDP datagram for the LoRaWAN packet-forwarder "
              "protocol, not just port 1700",
+    )
+    read.add_argument(
+        "--dtn",
+        action="store_true",
+        help="add a DTN / Bundle Protocol v7 pass (novel source endpoint "
+             "ids, unsecured bundles). Reads bundles over UDP 4556 — a "
+             "convergence layer, or the pcap-encapsulation bridge.",
+    )
+    read.add_argument(
+        "--dtn-any-port",
+        action="store_true",
+        help="try every UDP datagram for BPv7 bundles, not just port 4556",
     )
     read.add_argument(
         "--dnp3",

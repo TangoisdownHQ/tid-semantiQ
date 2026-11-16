@@ -18,7 +18,13 @@ from inspectors.ics import (
     ModbusCommand,
     ModbusException,
 )
-from inspectors.rf import BleAdvertiser, CanFrame, LoraDevice, LoraReplay
+from inspectors.rf import (
+    BleAdvertiser,
+    CanFrame,
+    DtnBundle,
+    LoraDevice,
+    LoraReplay,
+)
 from inspectors.uav import (
     MavlinkCommand,
     MavlinkPositionJump,
@@ -74,6 +80,9 @@ INSPECTOR_STACKS: Dict[str, Sequence[Inspector]] = {
     "lorawan": (
         LoraReplay(),
         LoraDevice(),
+    ),
+    "dtn": (
+        DtnBundle(),
     ),
 }
 

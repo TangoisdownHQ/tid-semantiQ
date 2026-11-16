@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 350" role="img"
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" role="img"
      aria-label="tid-semantiQ — who talked, to whom, how often, how much: readable through encryption.">
-  <rect width="1200" height="350" fill="#0a0d12"/>
+  <rect width="1200" height="400" fill="#0a0d12"/>
 
   <!-- ciphertext field with the questions the tool answers surfacing -->
   <g font-family="ui-monospace,Menlo,Consolas,monospace" font-size="23"
@@ -21,19 +21,19 @@
       91 ce 47</text>
   </g>
 
-  <line x1="60" y1="258" x2="1140" y2="258" stroke="#1d2731" stroke-width="2"/>
+  <line x1="60" y1="262" x2="1140" y2="262" stroke="#1d2731" stroke-width="2"/>
 
-  <!-- domains the tool reads; the broadcast-RF trio in the accent colour -->
-  <text x="60" y="292" font-family="ui-monospace,Menlo,Consolas,monospace"
-        font-size="15" letter-spacing="1" fill="#5b6b7a">TCP · TLS · DNS · HTTP · Modbus · DNP3 · MAVLink · <tspan fill="#2dd4a7">CAN · BLE · LoRaWAN</tspan></text>
+  <!-- domains the tool reads; the broadcast-RF trio and DTN in the accent -->
+  <text x="60" y="300" font-family="ui-monospace,Menlo,Consolas,monospace"
+        font-size="15" letter-spacing="1" fill="#5b6b7a">TCP · TLS · DNS · HTTP · Modbus · DNP3 · MAVLink · <tspan fill="#2dd4a7">CAN · BLE · LoRaWAN · DTN</tspan></text>
 
   <!-- wordmark row -->
   <g font-family="ui-monospace,Menlo,Consolas,monospace">
-    <text x="60" y="318" font-size="46" font-weight="700" fill="#e8eef3"
+    <text x="60" y="366" font-size="46" font-weight="700" fill="#e8eef3"
           letter-spacing="-0.5">tid-semanti<tspan fill="#2dd4a7">Q</tspan></text>
-    <text x="1140" y="300" text-anchor="end" font-size="18" fill="#93a5b4">
+    <text x="1140" y="348" text-anchor="end" font-size="18" fill="#93a5b4">
       reads packet captures — narrates what is happening</text>
-    <text x="1140" y="326" text-anchor="end" font-size="18" fill="#93a5b4">
+    <text x="1140" y="374" text-anchor="end" font-size="18" fill="#93a5b4">
       no model writes a verdict</text>
   </g>
 </svg>

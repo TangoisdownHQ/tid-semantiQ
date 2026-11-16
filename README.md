@@ -32,7 +32,7 @@ dependency.
 
 ## Status
 
-**v0.1, working end-to-end.** 681 tests pass.
+**v0.1, working end-to-end.** 700 tests pass.
 
 - **Observation report** — the default output, and the point of the tool. A
   plain-language account of the capture, a timeline, conversations resolved to
@@ -147,6 +147,17 @@ dependency.
   for a new device. LoRaWAN (`--lorawan`) reads a gateway's Semtech UDP
   backhaul — ordinary IP, no radio — and flags a frame-counter regression
   (the keyless replay signature) and devices new to the network.
+- **DTN / Bundle Protocol v7** (`--dtn`) — store-and-forward bundles, parsed
+  natively from CBOR (source/destination endpoint ids, lifetime, BPSec
+  presence). A bundle from an endpoint id the network has never carried is the
+  provenance finding; a BPSec-authenticated source is demoted out of it.
+  Carried over an IP convergence layer (UDP 4556) or wrapped by the bridge.
+- **Pcap-encapsulation bridge** (`tools/encapsulate.py`) — the answer to the
+  SDR cliff. It does **not** demodulate anything, but once a separate toolchain
+  (gr-lora, a BPv7 agent, a CCSDS demux) has recovered off-air frames, it wraps
+  each as a UDP datagram in an ordinary pcap so off-air LoRa and RF-carried DTN
+  flow through the **same** report as their captured-over-IP forms — no second
+  analysis path, no invented capture format.
 - **Three input formats**: pcap/pcapng, pcap + TLS keylog, and **HAR** from
   Burp / mitmproxy / browser devtools — no capture or keys needed.
 - **Live capture** (`semantiq.py live <iface>`) — capture from an interface
@@ -403,7 +414,7 @@ python3 semantiq.py read capture.pcap --trace 5
 python3 semantiq.py read capture.pcap --investigate 3
 
 # tests, and synthetic captures to try it on
-for t in tests/test_*.py; do PYTHONPATH=. python3 "$t"; done   # 681 tests
+for t in tests/test_*.py; do PYTHONPATH=. python3 "$t"; done   # 700 tests
 
 # measure detection-per-jitter + false positives against the real scorer
 python3 tools/calibrate.py
@@ -846,19 +857,25 @@ Ethernet, off a BLE sniffer, or as a `struct can_frame`. LoRaWAN was the
 surprise: its gateway backhaul is plain UDP, so the one domain that looked
 like it needed an SDR needed none.
 
-**The SDR cliff remains, and it is only RF capture.** LoRa *off the air*, DTN
-(Bundle Protocol), and live satellite links (CCSDS, Iridium) need a radio
-front end and demodulation — different mathematics, real budget. But the
-LoRaWAN result shows the shape of the answer: the parser/narrator engine is
-indifferent to where frames come from, so the honest next step for those is a
-**pcap-encapsulation bridge** — let an existing SDR toolchain (gr-lora, a
-BPv7 decoder, a CCSDS demux) demodulate and de-frame, hand the result to
-semantiQ as a pcap, and the existing report applies unchanged. SpaceWire and
-live satellite links are still gated on hardware access.
+**The SDR cliff remains, and it is only RF capture — and the bridge across it
+is now built.** LoRa *off the air*, DTN (Bundle Protocol) over an RF link, and
+live satellite links (CCSDS, Iridium) still need a radio front end and
+demodulation — different mathematics, real budget, not attempted here. But the
+LoRaWAN result showed the shape of the answer and `tools/encapsulate.py` now
+implements it: the **pcap-encapsulation bridge** takes frames an existing SDR /
+BP toolchain (gr-lora, a BPv7 agent, a CCSDS demux) has already recovered and
+wraps each as a UDP datagram in an ordinary pcap, choosing an encapsulation a
+semantiQ source already reads (`lorawan`, `dtn`, or raw `udp`). Off-air LoRa
+and RF-carried DTN then flow through the exact same report as their
+captured-over-IP forms, with no second analysis path. The bridge adds framing
+and nothing else — it does not demodulate, parse, or score. DTN's own BPv7
+parser (CBOR, native) landed with it, so a bundle is read whether it arrived
+over a TCP/UDP convergence layer or across the bridge. SpaceWire and the live
+RF capture itself are still gated on hardware access.
 
 ### What onboarding a domain actually cost
 
-Six domains in, the claim holds: **no new primitive for any of them**, no
+Seven domains in, the claim holds: **no new primitive for any of them**, no
 contract change, and a few small classifier inspectors each. The HTTP
 latency analyzer transferred to Modbus unchanged, because Wireshark supplies
 `modbus.response_time` and the primitive takes its attribute names as
@@ -874,9 +891,10 @@ But "a domain is a tshark field list" was only half true:
 | CAN | **native parser** | not IP at all; a `struct can_frame` off a SocketCAN interface, with the arbitration id as the whole identity |
 | BLE | **native parser** | a link-layer advertising packet off a ~$20 sniffer; Wireshark dissects it but the capture never touches tshark here |
 | LoRaWAN | **native parser** | a base64 PHYPayload inside the gateway's Semtech UDP backhaul — ordinary IP, decoded without keys and without an SDR |
+| DTN (BPv7) | **native parser** | a CBOR-encoded bundle over a convergence layer or the bridge; a tiny stdlib CBOR decoder reads the cleartext header |
 
-So the native-parser half of the capture contract is now the majority: four of
-the six non-web domains are native parsers, and nothing above `capture/` can
+So the native-parser half of the capture contract is now the majority: five of
+the seven non-web domains are native parsers, and nothing above `capture/` can
 tell which kind it got. `test_native_parser_needs_no_tshark` (MAVLink) and
 `test_no_sdr_plain_udp` (LoRaWAN) assert that directly.
 

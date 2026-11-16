@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT))
 from capture import ble as _BLE
 from capture import can as _CAN
 from capture import decode as D
+from capture import dtn as _DTN
 from capture import enterprise as _ENT
 from capture import lora as _LORA
 from capture.integrity import IntegrityTracker
@@ -134,6 +135,10 @@ def test_payload_decoders_never_raise():
         ("ble.parse_ad_structures", _BLE.parse_ad_structures),
         ("lora.parse_phypayload", _LORA.parse_phypayload),
         ("lora.semtech_phypayloads", _LORA._semtech_phypayloads),
+        # DTN BPv7: the CBOR decoder runs on attacker-influenced bundles and
+        # must honour its nesting/item ceiling rather than loop or overflow.
+        ("dtn.cbor_decode", _DTN.cbor_decode),
+        ("dtn.parse_bundle", _DTN.parse_bundle),
     ):
         _assert_no_raise(label, fn, cases)
 

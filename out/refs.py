@@ -251,6 +251,22 @@ REFERENCES: Dict[str, Tuple[str, str, str]] = {
         "it reveals that state. Cited for the user-enumeration timing oracle, "
         "which this tool finds from response-time clustering alone.",
     ),
+    "cwe:290": (
+        "Authentication Bypass by Spoofing",
+        "CWE · Access Control",
+        "A system trusts an identity that can be forged. On broadcast RF links "
+        "with no sender authentication — a BLE advertisement, a CAN frame — the "
+        "claimed identity is simply whatever the air carries, so a new one is "
+        "indistinguishable from an impersonation without out-of-band knowledge.",
+    ),
+    "cwe:294": (
+        "Authentication Bypass by Capture-replay",
+        "CWE · Access Control",
+        "A captured valid message is resent and accepted a second time. "
+        "LoRaWAN's defence is a frame counter that must only increase; a "
+        "counter that stalls or goes backwards is the visible signature of a "
+        "replayed frame, and it is readable with no key at all.",
+    ),
     "cwe:306": (
         "Missing Authentication for Critical Function",
         "CWE · Access Control",
@@ -340,6 +356,14 @@ REFERENCES: Dict[str, Tuple[str, str, str]] = {
         "value an attacker planted beforehand still identifies the "
         "now-authenticated session. Cited when the same identifier is seen "
         "before and after a login that appears to have succeeded.",
+    ),
+    "cwe:400": (
+        "Uncontrolled Resource Consumption",
+        "CWE · Availability",
+        "A flood of traffic exhausts a finite resource and denies service. On "
+        "a CAN bus a storm of error frames is what a babbling-idiot fault or a "
+        "bus-off attack looks like from the wire — the receivers spend their "
+        "capacity on errors rather than messages.",
     ),
     "cwe:522": (
         "Insufficiently Protected Credentials",

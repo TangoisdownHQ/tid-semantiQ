@@ -18,6 +18,7 @@ from inspectors.ics import (
     ModbusCommand,
     ModbusException,
 )
+from inspectors.rf import BleAdvertiser, CanFrame, LoraDevice, LoraReplay
 from inspectors.uav import (
     MavlinkCommand,
     MavlinkPositionJump,
@@ -60,6 +61,19 @@ INSPECTOR_STACKS: Dict[str, Sequence[Inspector]] = {
         MavlinkCommand(),
         MavlinkPositionJump(),
         MavlinkUnsigned(),
+    ),
+    # Broadcast RF domains. Each has a classifier whose output the ontology
+    # pairs with rarity.novel, plus — for LoRaWAN — a replay judge that is a
+    # finding on its own terms.
+    "can": (
+        CanFrame(),
+    ),
+    "ble": (
+        BleAdvertiser(),
+    ),
+    "lorawan": (
+        LoraReplay(),
+        LoraDevice(),
     ),
 }
 

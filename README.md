@@ -32,7 +32,7 @@ dependency.
 
 ## Status
 
-**v0.1, working end-to-end.** 651 tests pass.
+**v0.1, working end-to-end.** 681 tests pass.
 
 - **Observation report** — the default output, and the point of the tool. A
   plain-language account of the capture, a timeline, conversations resolved to
@@ -138,6 +138,15 @@ dependency.
   from unestablished sources, protocol enumeration, device restarts,
   reporting suppression, drone command injection and GPS position integrity.
   Three more domains, and the test of the "a domain is cheap" claim.
+- **CAN bus**, **Bluetooth LE** and **LoRaWAN** — three broadcast-RF domains,
+  all native parsers, none needing an SDR. CAN (`--can`, SocketCAN captures)
+  inventories arbitration ids and flags an id never seen on the bus — frame
+  injection — and error-frame storms. BLE (`--ble`, LL-sniffer captures)
+  inventories advertisers and flags a novel *public* advertiser, while
+  respecting address privacy so a rotating random address is never mistaken
+  for a new device. LoRaWAN (`--lorawan`) reads a gateway's Semtech UDP
+  backhaul — ordinary IP, no radio — and flags a frame-counter regression
+  (the keyless replay signature) and devices new to the network.
 - **Three input formats**: pcap/pcapng, pcap + TLS keylog, and **HAR** from
   Burp / mitmproxy / browser devtools — no capture or keys needed.
 - **Live capture** (`semantiq.py live <iface>`) — capture from an interface
@@ -394,7 +403,7 @@ python3 semantiq.py read capture.pcap --trace 5
 python3 semantiq.py read capture.pcap --investigate 3
 
 # tests, and synthetic captures to try it on
-for t in tests/test_*.py; do PYTHONPATH=. python3 "$t"; done   # 651 tests
+for t in tests/test_*.py; do PYTHONPATH=. python3 "$t"; done   # 681 tests
 
 # measure detection-per-jitter + false positives against the real scorer
 python3 tools/calibrate.py
@@ -828,34 +837,56 @@ because it runs on event time — but nothing here has been pointed at a NIC,
 and that step needs capture privileges and an explicit decision about what
 the tool is allowed to listen to.
 
-**Then cheap hardware:** Wi-Fi (~$20), BLE and CAN (~$20 each). CAN and BLE
-will follow the MAVLink pattern — native parsers, since Wireshark needs a
-capture format it will not get from a USB dongle. SDR is the one real cliff:
-different mathematics, real budget. SpaceWire and live satellite links are
-gated on hardware access.
+**Cheap hardware — done.** Wi-Fi (~$20), and now **BLE** and **CAN** (~$20
+each), plus **LoRaWAN** off a gateway's backhaul. All three followed the
+MAVLink pattern exactly — a native parser, a primitive-stack choice, a
+classifier inspector or two, an ontology — with no new primitive and no
+contract change, because a capture is a capture whether it arrived over
+Ethernet, off a BLE sniffer, or as a `struct can_frame`. LoRaWAN was the
+surprise: its gateway backhaul is plain UDP, so the one domain that looked
+like it needed an SDR needed none.
+
+**The SDR cliff remains, and it is only RF capture.** LoRa *off the air*, DTN
+(Bundle Protocol), and live satellite links (CCSDS, Iridium) need a radio
+front end and demodulation — different mathematics, real budget. But the
+LoRaWAN result shows the shape of the answer: the parser/narrator engine is
+indifferent to where frames come from, so the honest next step for those is a
+**pcap-encapsulation bridge** — let an existing SDR toolchain (gr-lora, a
+BPv7 decoder, a CCSDS demux) demodulate and de-frame, hand the result to
+semantiQ as a pcap, and the existing report applies unchanged. SpaceWire and
+live satellite links are still gated on hardware access.
 
 ### What onboarding a domain actually cost
 
-Three domains in, the claim holds: **no new primitive for any of them**, no
+Six domains in, the claim holds: **no new primitive for any of them**, no
 contract change, and a few small classifier inspectors each. The HTTP
 latency analyzer transferred to Modbus unchanged, because Wireshark supplies
 `modbus.response_time` and the primitive takes its attribute names as
 parameters.
 
-But "a domain is a tshark field list" was only two-thirds true:
+But "a domain is a tshark field list" was only half true:
 
 | domain | how | why |
 |---|---|---|
 | Modbus/TCP | tshark profile | 76 dissector fields |
 | DNP3 | tshark profile | 207 fields; link-layer CRCs that Wireshark validates for us |
 | MAVLink | **native parser** | Wireshark ships **no** MAVLink dissector — the one that exists is a Lua plugin generated from the MAVLink XML |
+| CAN | **native parser** | not IP at all; a `struct can_frame` off a SocketCAN interface, with the arbitration id as the whole identity |
+| BLE | **native parser** | a link-layer advertising packet off a ~$20 sniffer; Wireshark dissects it but the capture never touches tshark here |
+| LoRaWAN | **native parser** | a base64 PHYPayload inside the gateway's Semtech UDP backhaul — ordinary IP, decoded without keys and without an SDR |
 
-So MAVLink ended up demonstrating the other half of the capture contract:
-a domain can be a native parser, and nothing above `capture/` can tell which
-it got. `test_native_parser_needs_no_tshark` asserts that directly.
+So the native-parser half of the capture contract is now the majority: four of
+the six non-web domains are native parsers, and nothing above `capture/` can
+tell which kind it got. `test_native_parser_needs_no_tshark` (MAVLink) and
+`test_no_sdr_plain_udp` (LoRaWAN) assert that directly.
+
+The broadcast-RF trio also forced the first genuinely pair-less channels. CAN
+and BLE have no initiator/responder relationship at all — a frame is put on
+the air and everyone hears it — so they are the first `Direction.BROADCAST`
+domains, and `Asymmetry` correctly declines rather than inventing a direction.
 
 Modbus was the first test of the claim, and the one that exposed the most.
-Everything learned across the five is written up as a checklist in
+Everything learned across the domains is written up as a checklist in
 [the spec](docs/SPEC-observation.md#the-onboarding-checklist) — nine items,
 every one a mistake actually made, several of them twice. They share a shape:
 each produces plausible output rather than an error, so none announces

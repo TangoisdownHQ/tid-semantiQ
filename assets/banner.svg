@@ -23,6 +23,10 @@
 
   <line x1="60" y1="258" x2="1140" y2="258" stroke="#1d2731" stroke-width="2"/>
 
+  <!-- domains the tool reads; the broadcast-RF trio in the accent colour -->
+  <text x="60" y="292" font-family="ui-monospace,Menlo,Consolas,monospace"
+        font-size="15" letter-spacing="1" fill="#5b6b7a">TCP · TLS · DNS · HTTP · Modbus · DNP3 · MAVLink · <tspan fill="#2dd4a7">CAN · BLE · LoRaWAN</tspan></text>
+
   <!-- wordmark row -->
   <g font-family="ui-monospace,Menlo,Consolas,monospace">
     <text x="60" y="318" font-size="46" font-weight="700" fill="#e8eef3"

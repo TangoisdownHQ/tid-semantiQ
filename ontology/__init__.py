@@ -10,9 +10,12 @@ from __future__ import annotations
 from typing import Dict
 
 from core.score import Ontology
+from ontology.ble import BLE
+from ontology.can import CAN
 from ontology.dnp3 import DNP3
 from ontology.dns import DNS
 from ontology.http import HTTP
+from ontology.lorawan import LORAWAN
 from ontology.mavlink import MAVLINK
 from ontology.modbus import MODBUS
 from ontology.net import NET
@@ -30,7 +33,12 @@ ONTOLOGIES: Dict[str, Ontology] = {
     # exists is a Lua plugin generated from the MAVLink XML). See
     # capture/mavlink.py.
     MAVLINK.domain: MAVLINK,
-    # v0.5  can, ble
+    # v0.5 — cheap-hardware / broadcast RF domains, all native parsers. A
+    # domain with no ontology here is skipped by core.score.run, so these
+    # registrations are what make the parsers' output reach the report.
+    CAN.domain: CAN,
+    BLE.domain: BLE,
+    LORAWAN.domain: LORAWAN,
 }
 
 

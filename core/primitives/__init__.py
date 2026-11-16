@@ -167,6 +167,17 @@ STACKS: Dict[str, Sequence[Primitive]] = {
         Rarity(),
         Fanout(attr="adv_payload"),
     ),
+    # LoRaWAN over a gateway's Semtech UDP backhaul — a native parser, no SDR
+    # (see capture/lora.py). A device uplinks on a fixed duty cycle, so timing
+    # carries weight; Fanout over the port catches a device touching many
+    # application ports, and rarity answers "a device address new to this
+    # network". Same eight functions, different attributes — again.
+    "lorawan": (
+        Periodicity(direction=Direction.EGRESS),
+        Burstiness(),
+        Rarity(),
+        Fanout(attr="fport"),
+    ),
 }
 
 

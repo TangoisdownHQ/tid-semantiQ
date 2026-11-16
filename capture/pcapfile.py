@@ -19,7 +19,9 @@ from typing import Iterator, Tuple
 
 __all__ = ["read_frames", "read_stream", "LINKTYPE_ETHERNET", "LINKTYPE_RAW", "LINKTYPE_LINUX_SLL",
            "LINKTYPE_LINUX_SLL2", "LINKTYPE_NULL",
-           "LINKTYPE_IEEE802_11", "LINKTYPE_IEEE802_11_RADIOTAP"]
+           "LINKTYPE_IEEE802_11", "LINKTYPE_IEEE802_11_RADIOTAP",
+           "LINKTYPE_CAN_SOCKETCAN",
+           "LINKTYPE_BLUETOOTH_LE_LL", "LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR"]
 
 LINKTYPE_NULL = 0
 LINKTYPE_ETHERNET = 1
@@ -30,6 +32,15 @@ LINKTYPE_LINUX_SLL2 = 276
 #: carrying the radio metadata (channel, signal) the adapter adds.
 LINKTYPE_IEEE802_11 = 105
 LINKTYPE_IEEE802_11_RADIOTAP = 127
+#: SocketCAN. One `struct can_frame` per record, with the 32-bit CAN id and
+#: its flag bits stored BIG-ENDIAN by the link type (the Linux native form is
+#: host-endian; libpcap normalises it). See capture/can.py.
+LINKTYPE_CAN_SOCKETCAN = 227
+#: Bluetooth Low Energy link layer. 251 is the bare LL packet (Access Address
+#: then PDU); 256 prepends a 10-octet pseudo-header carrying the RF channel,
+#: signal/noise power and CRC-validity flags a sniffer adds. See capture/ble.py.
+LINKTYPE_BLUETOOTH_LE_LL = 251
+LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR = 256
 
 _PCAP_MAGICS = {
     0xA1B2C3D4: ("<", 1_000_000),      # little-endian, microseconds

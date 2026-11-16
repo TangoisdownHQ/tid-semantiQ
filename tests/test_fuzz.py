@@ -22,8 +22,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from capture import ble as _BLE
+from capture import can as _CAN
 from capture import decode as D
 from capture import enterprise as _ENT
+from capture import lora as _LORA
 from capture.integrity import IntegrityTracker
 from capture.neighbor import NeighborTable
 from capture.osfp import tcp_signature
@@ -124,6 +127,13 @@ def test_payload_decoders_never_raise():
         ("ent.smb_info", _ENT.smb_info),
         ("ent.kerberos_message", _ENT.kerberos_message),
         ("ent.ldap_bind_dn", _ENT.ldap_bind_dn),
+        # Broadcast-RF native parsers — each reads an adversarial buffer off
+        # the air (CAN, BLE) or out of an attacker-influenced JSON (LoRaWAN).
+        ("can.parse_can_frame", _CAN.parse_can_frame),
+        ("ble.parse_ble_ll", _BLE.parse_ble_ll),
+        ("ble.parse_ad_structures", _BLE.parse_ad_structures),
+        ("lora.parse_phypayload", _LORA.parse_phypayload),
+        ("lora.semtech_phypayloads", _LORA._semtech_phypayloads),
     ):
         _assert_no_raise(label, fn, cases)
 

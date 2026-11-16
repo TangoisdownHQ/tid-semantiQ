@@ -949,6 +949,66 @@ GLOSSARY: List[Term] = [
         see=["rarity / prevalence"],
     ),
     Term(
+        "CAN bus (arbitration id)",
+        [r"\bCAN\b bus", r"arbitration id", r"\bcan_id\b", r"can\.injection",
+         r"error[- ]frame"],
+        "A vehicle/industrial bus where a message is an id plus a few bytes, "
+        "broadcast to every node.",
+        "CAN (Controller Area Network) is the bus inside almost every vehicle "
+        "and much industrial machinery. It has no addresses and no sender "
+        "identity at all: a frame is an arbitration id (which also sets its "
+        "priority) and up to eight data bytes, put on a shared wire that every "
+        "node hears. Each controller emits a fixed set of ids on fixed cycles, "
+        "so the id is effectively the channel — and because nothing "
+        "authenticates a sender, an id that has never appeared on the bus is "
+        "the signature of frame injection or of a fuzzer walking the id space. "
+        "A storm of error frames is the other signal: what a failing "
+        "transceiver or a bus-off attack looks like from the wire. The tool "
+        "reads the bus passively; it cannot confirm what an injected frame "
+        "actuates, and says so.",
+        see=["rarity / prevalence"],
+    ),
+    Term(
+        "BLE advertising (advertiser, address privacy)",
+        [r"\bBLE\b", r"Bluetooth ?LE", r"\badvertiser\b", r"advertising "
+         r"(packet|channel)", r"adv_addr", r"random address"],
+        "The broadcast packets BLE devices emit before any connection, and "
+        "the address privacy that complicates reading them.",
+        "Before any connection exists, a Bluetooth Low Energy device "
+        "broadcasts advertising packets — a beacon, a fitness tracker, a "
+        "phone offering to pair. These are readable off a ~$20 sniffer with "
+        "no pairing and no key, and they carry the advertiser's address, the "
+        "device name, and vendor-specific data. The catch is address privacy: "
+        "a PUBLIC address is burned into the device and stable, so a public "
+        "address never seen before is a genuinely new device — but a RANDOM "
+        "address is usually rotated every few minutes on purpose, so a new one "
+        "is the protocol working, not an intruder. The tool flags a novel "
+        "public advertiser and deliberately stays quiet about novel random "
+        "ones, because alerting on correct privacy behaviour is how a report "
+        "becomes unreadable.",
+        see=["rarity / prevalence", "MAC / OUI vendor"],
+    ),
+    Term(
+        "LoRaWAN (frame counter)",
+        [r"\bLoRaWAN\b", r"\bLoRa\b", r"frame counter", r"\bfcnt\b",
+         r"dev_addr", r"Semtech", r"packet.forwarder"],
+        "A long-range low-power IoT protocol; its replay defence is a "
+        "cleartext counter that must only ever rise.",
+        "LoRaWAN carries small messages from battery sensors over kilometres "
+        "of radio. The air side needs special hardware, but a gateway "
+        "demodulates every packet it hears and forwards it to the network "
+        "server over an ORDINARY UDP backhaul (the Semtech packet-forwarder "
+        "protocol), so tapping that backhaul reads every frame with no radio "
+        "at all. The application payload is AES-encrypted and the tool reports "
+        "only its size — but the frame counter is cleartext, and LoRaWAN's "
+        "entire replay defence is that this counter only ever increases. A "
+        "counter that stalls or goes backwards is the visible signature of a "
+        "replayed or rolled-back frame, readable with no key. The honest "
+        "caveat: a genuine device reset also resets the counter, so the "
+        "finding names that as the thing to rule out.",
+        see=["rarity / prevalence", "encrypted traffic"],
+    ),
+    Term(
         "capture artefacts (snaplen, SPAN duplicates)",
         [r"\bsnaplen\b", r"CAPTURE ARTEFACTS", r"byte-identical",
          r"SPAN port", r"\btruncated\b", r"timestamp earlier",

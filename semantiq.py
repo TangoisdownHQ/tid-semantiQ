@@ -119,6 +119,25 @@ def cmd_read(args: argparse.Namespace) -> int:
         mavlink_source = MavlinkSource(path, any_port=args.mavlink_any_port)
         sources.append(mavlink_source)
 
+    # Broadcast RF domains, each a NATIVE parser for the same reason MAVLink is
+    # — the capture is not IP (CAN, BLE) or carries an embedded PHYPayload the
+    # stock dissector set does not reach (LoRaWAN), and none needs an SDR: CAN
+    # and BLE come off ~$20 adapters, LoRaWAN off a gateway's plain-UDP
+    # backhaul. Opt-in by link type, so pointing --ble at an Ethernet capture
+    # simply yields nothing rather than guessing.
+    if args.can:
+        from capture.can import CanSource
+
+        sources.append(CanSource(path))
+    if args.ble:
+        from capture.ble import BleSource
+
+        sources.append(BleSource(path))
+    if args.lorawan:
+        from capture.lora import LoraSource
+
+        sources.append(LoraSource(path, any_port=args.lorawan_any_port))
+
     # Content pass: opt-in, needs tshark. Implied by --keylog, since supplying
     # keys and getting no content analysis would be a silent no-op.
     tshark_source = None
@@ -930,7 +949,8 @@ def _add_shared_flags(parser: argparse.ArgumentParser) -> None:
     # Flags the live path never uses but the shared analysis tail reads.
     parser.set_defaults(
         keylog=None, http=False, modbus=False, dnp3=False, mavlink=False,
-        mavlink_any_port=False, limit=None,
+        mavlink_any_port=False, can=False, ble=False, lorawan=False,
+        lorawan_any_port=False, limit=None,
     )
 
 
@@ -1011,6 +1031,30 @@ def main(argv=None) -> int:
         "--mavlink-any-port",
         action="store_true",
         help="try every UDP datagram for MAVLink, not just the usual ports",
+    )
+    read.add_argument(
+        "--can",
+        action="store_true",
+        help="add a CAN-bus pass (arbitration-id inventory, injected ids, "
+             "error-frame storms). Native parser for SocketCAN captures.",
+    )
+    read.add_argument(
+        "--ble",
+        action="store_true",
+        help="add a Bluetooth LE advertising pass (device inventory, novel "
+             "public advertisers). Native parser for BLE-LL sniffer captures.",
+    )
+    read.add_argument(
+        "--lorawan",
+        action="store_true",
+        help="add a LoRaWAN pass over a gateway's Semtech UDP backhaul "
+             "(frame-counter replay, novel devices). Needs no SDR.",
+    )
+    read.add_argument(
+        "--lorawan-any-port",
+        action="store_true",
+        help="try every UDP datagram for the LoRaWAN packet-forwarder "
+             "protocol, not just port 1700",
     )
     read.add_argument(
         "--dnp3",

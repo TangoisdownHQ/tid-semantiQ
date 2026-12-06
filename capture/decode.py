@@ -31,7 +31,7 @@ __all__ = ["IPPacket", "Segment", "DNS_RCODES", "decode_ip", "decode_tcp", "deco
            "PROTO_ICMP", "PROTO_ICMPV6", "is_private", "scope_of",
            "ssh_banner", "ntp_info", "NtpInfo", "dhcp_info", "DhcpInfo",
            "quic_info", "QuicInfo", "ethernet_src_mac",
-           "arp_info", "ArpInfo", "ndp_pairings", "dot11_frame"]
+           "arp_info", "ArpInfo", "ndp_pairings", "dot11_frame", "radiotap_info"]
 
 _ETHERTYPE_IPV4 = 0x0800
 _ETHERTYPE_IPV6 = 0x86DD
@@ -288,6 +288,76 @@ def dot11_frame(linktype: int, frame: bytes) -> Optional[bytes]:
             return None
         return frame[rt_len:]
     return None
+
+
+#: radiotap default-namespace fields as (alignment, size), only for the
+#: low-order bits that can PRECEDE the two we read — the dBm antenna signal
+#: (bit 5) and the channel (bit 3). Nothing above bit 5 can shift their
+#: offset, so the MCS/VHT/A-MPDU fields (with their larger alignments) are
+#: never walked and their presence cannot throw the parse off.
+_RADIOTAP_FIELDS = {
+    0: (8, 8),   # TSFT                               u64
+    1: (1, 1),   # Flags                              u8
+    2: (1, 1),   # Rate                               u8
+    3: (2, 4),   # Channel: frequency u16 + flags u16
+    4: (2, 2),   # FHSS                               u16
+    5: (1, 1),   # dBm Antenna Signal                 s8
+}
+
+
+def radiotap_info(frame) -> dict:
+    """Per-frame radio metadata from a radiotap header: signal and channel.
+
+    Returns ``{"signal_dbm": int}`` and/or ``{"channel_mhz": int}`` where the
+    header carries them, or ``{}`` when it is malformed or carries neither.
+    This is the follow-on `_strip_link` left undone: it skipped the radiotap
+    header whole to reach the 802.11 frame, and the signal strength and channel
+    that let a reader tell a near access point from a far one, or place a
+    device on a band, live in the fields it skipped.
+
+    Field offsets are computed by walking the present bitmap in bit order with
+    each field's natural alignment *relative to the start of the header* — the
+    radiotap rule. Only bits 0..5 are walked (see `_RADIOTAP_FIELDS`). Accepts
+    a bytes or a memoryview (the caller hands a zero-copy view so the control-
+    frame bulk pays nothing). Bounds-checked throughout: the fuzz suite feeds
+    this hostile bytes and it must return `{}`, never raise.
+    """
+    if len(frame) < 8:
+        return {}
+    rt_len = struct.unpack("<H", bytes(frame[2:4]))[0]
+    if rt_len < 8 or len(frame) < rt_len:
+        return {}
+    # Present bitmap: one or more 4-byte words; bit 31 chains another word.
+    pos = 4
+    present = None
+    while True:
+        if pos + 4 > rt_len:
+            return {}
+        word = struct.unpack("<I", bytes(frame[pos:pos + 4]))[0]
+        if present is None:
+            present = word          # default-namespace fields follow the chain
+        pos += 4
+        if not (word & 0x80000000):
+            break
+        if pos >= 4 + 4 * 8:        # runaway/hostile chain: give up cleanly
+            return {}
+
+    info: dict = {}
+    for bit in range(0, 6):
+        if not (present & (1 << bit)):
+            continue
+        align, size = _RADIOTAP_FIELDS[bit]
+        misalign = pos % align      # alignment is from the header start = pos
+        if misalign:
+            pos += align - misalign
+        if pos + size > rt_len:
+            break                   # truncated before the field we wanted
+        if bit == 3:
+            info["channel_mhz"] = struct.unpack("<H", bytes(frame[pos:pos + 2]))[0]
+        elif bit == 5:
+            info["signal_dbm"] = struct.unpack("<b", bytes(frame[pos:pos + 1]))[0]
+        pos += size
+    return info
 
 
 def _strip_dot11(data: bytes) -> Optional[bytes]:

@@ -32,7 +32,7 @@ dependency.
 
 ## Status
 
-**v0.1, working end-to-end.** 700 tests pass.
+**v0.1, working end-to-end.** 724 tests pass.
 
 - **Observation report** — the default output, and the point of the tool. A
   plain-language account of the capture, a timeline, conversations resolved to
@@ -177,16 +177,49 @@ dependency.
   ciphertext with no readable structure — the Wi-Fi parallel to an encrypted
   TLS record — so on a protected network the meaning is in the metadata, not
   the payload. **Management-frame intelligence** reads exactly that: the
-  beacons naming the access points and SSIDs in the air, the probe requests
-  in which a device leaks the networks it has joined before (fingerprinting
-  it), and deauthentication frames — a flood of which is the classic Wi-Fi
+  beacons naming the access points and SSIDs in the air — each placed on its
+  **channel and band** and ranged by the **signal strength (dBm)** read from
+  the radiotap header, and flagged **OPEN** when its beacon advertises no
+  encryption (the one case where a Wi-Fi payload, not just its metadata, is
+  exposed) — the probe requests in which a device leaks the networks it has
+  joined before (fingerprinting it, and ranged the same way), and
+  deauthentication frames — a flood of which is the classic Wi-Fi
   denial-of-service and the opening of an evil-twin or handshake-capture
-  attack, reported with the caveat that normal disconnects deauth too. It
-  also catches the **WPA 4-way handshake** itself — the unencrypted EAPOL
-  messages — and flags when a capture holds enough to crack the passphrase
-  offline (a nonce+MIC pair, or a **PMKID** from the first message, which
-  needs no client at all), with the honest line that capture is not
-  compromise, it is the step before it.
+  attack. Deauths are turned into a **rate**, not just a count, and a pair is
+  flagged a likely flood on a high sustained rate or a count no roam could
+  explain — still a lead to confirm, with the caveat that normal disconnects
+  deauth too, and with physically-impossible rates from a skewed capture clock
+  discarded rather than shown. It also catches the **WPA 4-way handshake**
+  itself — the unencrypted EAPOL messages — and flags when a capture holds
+  enough to crack the passphrase offline (a nonce+MIC pair, or a **PMKID**
+  from the first message, which needs no client at all), with the honest line
+  that capture is not compromise, it is the step before it. A capture that is
+  *all* 802.11 management and control with no IP at all — the ordinary shape
+  of a monitor-mode sweep — is narrated in full on this evidence, never
+  dismissed as "nothing decoded". The narration opens with a **summary** (how
+  many networks, on which bands, how many open or hidden, the share of clients
+  behind a randomised MAC) and shows the strongest few of each kind; the
+  **complete enumeration** — every BSSID with its band, channel, signal and
+  open flag, every open network, every deauth source — prints as a `WIRELESS
+  INVENTORY` (suppress with `--no-inventory`, widen the narration lists with
+  `--top N`), and the whole picture including the full per-client probe list is
+  in `--json` (`jq '.wireless.aps'`, `jq '.wireless.open_networks'`). Pass
+  `--enrich-oui <manuf>` (Wireshark's `manuf` or nmap's `nmap-mac-prefixes`)
+  and every access point and deauth source is named by its hardware **vendor**
+  — a randomised MAC resolves to no vendor, which is itself the signal that it
+  is randomised. Each AP also carries its real **security** (open / WEP / WPA /
+  WPA2-PSK / WPA2-Enterprise / WPA3-SAE, read from the RSN element), whether
+  **PMF** (management-frame protection) is on — the control that decides
+  whether the deauth flood above can actually touch it — whether it advertises
+  **WPS**, and its **Wi-Fi generation**. Beyond the networks themselves it maps
+  the **associations** — which station is on which AP, and who is moving the
+  most traffic, read from the cleartext *addressing* of even encrypted data
+  frames (the real topology, no key needed) — the busiest **channels**,
+  explicit **(re)association/auth** attempts, and flags a **shared SSID** as a
+  likely *evil twin* when its BSSIDs disagree on encryption (one open, one
+  protected), as against ordinary mesh. The full access-point table exports to
+  CSV with `--wifi-csv`, and `--wifi-ssid NAME` / `--wifi-bssid MAC` focus the
+  on-screen detail on one network while the summary stays capture-wide.
 - **Streaming mode** (`--stream`) — sliding windows on an event-time clock,
   bounded memory, and an advisory when the window is too short to hold the
   cadences present.
@@ -414,7 +447,7 @@ python3 semantiq.py read capture.pcap --trace 5
 python3 semantiq.py read capture.pcap --investigate 3
 
 # tests, and synthetic captures to try it on
-for t in tests/test_*.py; do PYTHONPATH=. python3 "$t"; done   # 700 tests
+for t in tests/test_*.py; do PYTHONPATH=. python3 "$t"; done   # 724 tests
 
 # measure detection-per-jitter + false positives against the real scorer
 python3 tools/calibrate.py

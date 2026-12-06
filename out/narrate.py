@@ -246,7 +246,7 @@ def narrate(
     # the record is suspect before reading measurements computed from it.
     lines += _capture_integrity(stats)
     lines += _neighbor_conflicts(stats)
-    lines += _wireless(stats)
+    lines += _wireless(stats, top_n, enricher)
     lines += _encrypted_dns(series)
     lines += _paths(stats, names)
     lines += _timeline(series, top_n)
@@ -300,10 +300,20 @@ def _overview(series, stats, source_name) -> List[str]:
             out.append(f"  frames      {frames:,} read, {decoded:,} decoded "
                        f"({share:.1f}%)")
             if decoded < frames:
-                # Undecoded frames are usually ARP or a non-IP ethertype, not
-                # a defect — but an unexplained gap is worth seeing.
-                out.append(f"              {frames - decoded:,} not IP/TCP/UDP "
-                           "(ARP, link-local, or an unhandled ethertype)")
+                # Undecoded frames are not a defect — but an unexplained gap is
+                # worth seeing, and the honest explanation depends on the link.
+                # On a monitor-mode Wi-Fi capture the undecoded bulk is 802.11
+                # management/control and encrypted data frames that carry no IP
+                # at all; the WIRELESS section below is precisely their reading.
+                # Calling those "an unhandled ethertype" would contradict it.
+                if stats.get("wireless"):
+                    out.append(
+                        f"              {frames - decoded:,} carry no IP — "
+                        "802.11 management, control and encrypted data frames "
+                        "(read in WIRELESS below, not decoded as traffic)")
+                else:
+                    out.append(f"              {frames - decoded:,} not IP/TCP/UDP "
+                               "(ARP, link-local, or an unhandled ethertype)")
         mix = [
             f"{int(stats[k]):,} {k}" for k in ("tcp", "udp", "dns", "http")
             if stats.get(k)
@@ -1861,16 +1871,27 @@ def _verdict(series, stats, names) -> List[str]:
     # dominates (little or no IP, but access points / probes seen).
     wifi = stats.get("wireless") or {}
     if wifi and total == 0:
-        aps = len(wifi.get("aps") or {})
-        probes = len(wifi.get("probes") or {})
-        deauth = (wifi.get("deauths") or {}).get("total", 0)
+        # From the capture-wide summary when present, so a --wifi-ssid focus
+        # narrows the detail below without shrinking this top-line verdict.
+        summary = wifi.get("summary") or {}
+        aps = summary.get("aps", len(wifi.get("aps") or {}))
+        probes = summary.get("clients", len(wifi.get("probes") or {}))
+        deauth_info = wifi.get("deauths") or {}
+        deauth = deauth_info.get("total", 0)
         bits = []
         if aps:
-            bits.append(_plural(aps, "access point"))
+            open_n = summary.get("open", len(wifi.get("open_networks") or []))
+            ap_bit = _plural(aps, "access point")
+            if open_n:
+                ap_bit += f" ({open_n} open)"
+            bits.append(ap_bit)
         if probes:
             bits.append(f"{_plural(probes, 'client')} probing")
         if deauth:
-            bits.append(f"{deauth:,} deauth/disassoc frame(s)")
+            d = f"{deauth:,} deauth/disassoc frame(s)"
+            if deauth_info.get("flood"):
+                d += " including a flood consistent with a deauth attack"
+            bits.append(d)
         sentence = ("A Wi-Fi monitor-mode capture" + _span_clause(span)
                     + ": " + ", ".join(bits) + ".")
         out += _wrap(sentence)
@@ -2094,17 +2115,56 @@ def _encrypted_dns(series) -> List[str]:
     return out
 
 
-def _wireless(stats) -> List[str]:
+def _signal_word(dbm) -> str:
+    """A plain word for an RSSI in dBm — how near the emitter was.
+
+    The usual Wi-Fi rule of thumb: nearer zero is stronger. Above about
+    −50 dBm the emitter is within a room; below −80 it is at the edge of
+    being heard at all. The word is a reading aid; the number is the fact.
+    """
+    if dbm is None:
+        return ""
+    if dbm >= -50:
+        return "strong/near"
+    if dbm >= -67:
+        return "good"
+    if dbm >= -80:
+        return "weak"
+    return "very weak/far"
+
+
+def _mac_vendor(enricher, mac: str) -> Optional[str]:
+    """Vendor for a MAC when an OUI dataset is loaded, else None.
+
+    A randomised (locally-administered) or multicast MAC names no vendor and
+    the enricher returns None for it — so a modern phone's rotating probe MAC
+    is left unlabelled rather than guessed at, which is itself the honest
+    signal that it is randomised.
+    """
+    if enricher is not None and getattr(enricher, "loaded", False) and mac:
+        return enricher.lookup_mac(mac)
+    return None
+
+
+def _wireless(stats, top_n: int = TOP_N, enricher=None) -> List[str]:
     """Wi-Fi management-frame intelligence, from a monitor-mode capture.
 
-    Printed only when management frames were seen. The networks in the air,
-    the networks devices are looking for (which fingerprints them), and the
-    deauthentication count — the last with the standing caveat that normal
-    disconnects deauth too, so a flood is a lead, not a verdict.
+    Printed only when management frames were seen, and laid out as a briefing:
+    a SUMMARY of the air first (how many networks, on which bands, how many
+    open or hidden, how many clients and how many hiding behind a randomised
+    MAC), then the access points (placed by band/channel and ranged by
+    signal), the networks seen from several BSSIDs (mesh — or an evil twin),
+    the open networks, the names clients are hunting for, the probing devices
+    themselves, the captured handshakes, and the deauthentications — rolled up
+    by the station SENDING them and by target pair, with a rate, because a
+    rate and a single busy source are what separate an attack from a roam.
+
+    `top_n` (the --top flag) sets how many rows each list shows.
     """
     wifi = (stats or {}).get("wireless") or {}
     if not wifi:
         return []
+    n = max(1, top_n)
 
     out = _rule("WIRELESS (802.11 management)")
     out += _wrap(
@@ -2113,36 +2173,228 @@ def _wireless(stats) -> List[str]:
         "where the meaning is.",
     )
 
+    focus = wifi.get("_focus")
+    if focus:
+        target = focus.get("ssid") or focus.get("bssid")
+        out += _wrap(
+            f"Focused on {target!r}: {focus.get('matched', 0)} matching access "
+            "point(s). The summary, channels and deauth totals below still "
+            "describe the whole capture.",
+        )
+
+    pad = "                 "        # continuation indent under a label
+
+    s = wifi.get("summary") or {}
+    if s:
+        head = []
+        if s.get("aps"):
+            head.append(_plural(s["aps"], "access point"))
+        if s.get("clients"):
+            head.append(f"{s['clients']:,} probing client(s)")
+        if s.get("handshakes"):
+            head.append(f"{s['handshakes']:,} WPA handshake(s)")
+        if s.get("deauths"):
+            head.append(f"{s['deauths']:,} deauth frame(s)")
+        out.append("")
+        out.append("  summary        " + " · ".join(head))
+        bands = s.get("bands") or {}
+        if bands or s.get("unplaced"):
+            bits = [f"{b} {bands[b]:,}" for b in ("2.4 GHz", "5 GHz", "6 GHz")
+                    if bands.get(b)]
+            if s.get("unplaced"):
+                bits.append(f"{s['unplaced']:,} unplaced")
+            out.append(pad + "bands: " + " · ".join(bits))
+        sec = []
+        if s.get("open"):
+            sec.append(f"{s['open']:,} open")
+        if s.get("hidden"):
+            sec.append(f"{s['hidden']:,} hidden SSID")
+        if s.get("crackable"):
+            sec.append(f"{s['crackable']:,} handshake(s) crackable offline")
+        if sec:
+            out.append(pad + " · ".join(sec))
+        mix = s.get("security") or {}
+        if mix:
+            order = ["open", "WEP", "WPA", "WPA2-PSK", "WPA2-Enterprise",
+                     "WPA2", "WPA3/WPA2", "WPA3-SAE"]
+            keys = [k for k in order if mix.get(k)] + \
+                   [k for k in mix if k not in order]
+            out.append(pad + "security: "
+                       + " · ".join(f"{k} {mix[k]:,}" for k in keys))
+        posture = []
+        if s.get("no_pmf"):
+            posture.append(f"{s['no_pmf']:,} protected AP(s) WITHOUT PMF "
+                           "(vulnerable to the deauth flood)")
+        if s.get("wps"):
+            posture.append(f"{s['wps']:,} advertising WPS")
+        if posture:
+            out.append(pad + " · ".join(posture))
+        if s.get("associated_stations"):
+            out.append(pad + f"{s['associated_stations']:,} station(s) seen "
+                       f"associated across {s.get('aps_with_clients', 0):,} "
+                       "AP(s) (from data-frame addressing)")
+        rnd, cl = s.get("randomized") or 0, s.get("clients") or 0
+        if rnd and cl:
+            out.append(pad + f"{rnd:,} of {cl:,} probing clients "
+                       f"({round(100 * rnd / cl)}%) use randomised MACs")
+
     aps = wifi.get("aps") or {}
     if aps:
+        ranked = sorted(aps.items(), key=lambda kv: -kv[1].get("beacons", 0))
         out.append("")
-        out.append(f"  access points  {len(aps)} seen")
-        for bssid, ap in sorted(aps.items(),
-                                key=lambda kv: -kv[1].get("beacons", 0))[:8]:
+        out.append(f"  access points  {len(aps):,} seen"
+                   + (f" (top {n} by beacons)" if len(aps) > n else ""))
+        for bssid, ap in ranked[:n]:
             ssid = ap.get("ssid") or "<no SSID tag>"
-            out.append(f"     {bssid}  {ssid}  ({ap.get('beacons', 0):,} beacon(s))")
+            extras = [f"{ap.get('beacons', 0):,} beacon(s)"]
+            ch = ap.get("channel")
+            if ch:
+                extras.append(f"ch {ch}"
+                              + (f"/{ap['band']}" if ap.get("band") else ""))
+            sig = ap.get("signal_dbm")
+            if sig is not None:
+                extras.append(f"{sig} dBm {_signal_word(sig)}")
+            security = ap.get("security")
+            if security and security != "open":
+                pmf = ap.get("pmf")
+                extras.append(security + (" no-PMF" if pmf == "off" else ""))
+            if ap.get("generation") and ap["generation"] != "legacy":
+                extras.append(ap["generation"])
+            if ap.get("clients"):
+                extras.append(_plural(ap["clients"], "client"))
+            vendor = _mac_vendor(enricher, bssid)
+            if vendor:
+                extras.append(vendor)
+            if ap.get("open"):
+                extras.append("OPEN — no encryption")
+            out.append(f"     {bssid}  {ssid}  ({', '.join(extras)})")
+
+    multi = wifi.get("multi_bssid") or []
+    if multi:
+        suspicious = [m for m in multi if m.get("suspicious")]
+        out.append("")
+        head = (f"  shared SSIDs   {len(multi):,} network name(s) seen from "
+                "two or more BSSIDs")
+        if suspicious:
+            head += (f"   ← {_plural(len(suspicious), 'EVIL-TWIN lead')} "
+                     "(copies disagree on encryption)")
+        out.append(head)
+        for m in multi[:n]:
+            if m.get("suspicious"):
+                secs = "/".join(m.get("securities") or []) or "mixed"
+                tag = f"  ← TWIN LEAD: advertised as {secs}"
+            else:
+                tag = "  (OPEN)" if m.get("open") else ""
+            out.append(f"     {m['bssids']:>3} APs  {m['ssid']}{tag}")
+        out += _wrap(
+            "usually mesh or band-steering — one network spread across radios "
+            "and bands, all with the same encryption. A name flagged a TWIN "
+            "LEAD is one whose copies DISAGREE on encryption (one open, one "
+            "protected, or different schemes) — the shape of a rogue access "
+            "point cloning an SSID to draw clients onto it. Still a lead to "
+            "confirm against whether every BSSID is the real operator's.",
+            indent=pad,
+        )
+
+    open_nets = wifi.get("open_networks") or []
+    if open_nets:
+        named = [(aps.get(b) or {}).get("ssid") or b for b in open_nets[:n]]
+        out.append("")
+        out.append(f"  open networks  {len(open_nets):,} advertising no "
+                   "encryption (beacon Privacy bit clear)")
+        out.append("     " + ", ".join(named)
+                   + (f", … (+{len(open_nets) - n} more)"
+                      if len(open_nets) > n else ""))
+        out += _wrap(
+            "an open network carries its data frames in the clear — anything "
+            "above it that is not itself using TLS/HTTPS is readable by anyone "
+            "in range. This is the one case on a Wi-Fi capture where the "
+            "payload, not just the metadata, is exposed.",
+            indent=pad,
+        )
+
+    assoc = wifi.get("associations") or {}
+    top_aps = assoc.get("top_aps") or []
+    if top_aps:
+        out.append("")
+        out.append(f"  associations   {assoc.get('stations', 0):,} station(s) "
+                   f"on {assoc.get('aps_with_clients', 0):,} AP(s) — who is "
+                   "actually connected to what, from data-frame addressing")
+        for a in top_aps[:n]:
+            name = a.get("ssid") or "<hidden/unknown>"
+            vendor = _mac_vendor(enricher, a["bssid"])
+            vtag = f" [{vendor}]" if vendor else ""
+            out.append(f"     {a['clients']:>3} clients  {a['bssid']}{vtag}  "
+                       f"{name}")
+        talkers = assoc.get("top_talkers") or []
+        if talkers:
+            out.append("     busiest stations (data volume, encrypted or not):")
+            for t in talkers[:n]:
+                vendor = _mac_vendor(enricher, t["sta"])
+                vtag = f" [{vendor}]" if vendor else ""
+                out.append(f"       {_bytes(t['bytes']):>9}  "
+                           f"{t['sta']}{vtag}")
+
+    channels = wifi.get("channels") or []
+    if channels:
+        out.append("")
+        out.append("  channels       busiest by beacon volume (co-channel "
+                   "contention)")
+        for c in channels[:n]:
+            out.append(f"     {c['band']} ch {c['channel']:<4}  "
+                       f"{c['aps']:>3} AP(s)  {c['beacons']:,} beacon(s)")
+
+    sought = wifi.get("most_probed") or []
+    if sought:
+        out.append("")
+        out.append("  sought networks  the named networks the most clients "
+                   "are looking for")
+        for name, c in sought[:n]:
+            out.append(f"     {c:>5,}  {name}")
+
+    attempts = wifi.get("assoc_requests") or {}
+    auth_frames = (wifi.get("summary") or {}).get("auth_frames") or 0
+    if attempts or auth_frames:
+        out.append("")
+        bits = []
+        if attempts:
+            bits.append(f"{len(attempts):,} station(s) sent (re)association "
+                        "requests")
+        if auth_frames:
+            bits.append(f"{auth_frames:,} authentication frame(s)")
+        out.append("  connections    " + " · ".join(bits)
+                   + " — real join attempts, not just probe history")
 
     probes = wifi.get("probes") or {}
+    client_sig = wifi.get("client_signal") or {}
     if probes:
         out.append("")
-        out.append(f"  probe requests {len(probes)} client(s) looking for "
+        out.append(f"  probe requests {len(probes):,} client(s) looking for "
                    "networks — each named network is one the device has "
                    "joined before")
         for client, ssids in sorted(probes.items(),
-                                    key=lambda kv: -sum(kv[1].values()))[:8]:
+                                    key=lambda kv: -sum(kv[1].values()))[:n]:
             wanted = ", ".join(name for name, _c in
                                Counter(ssids).most_common(6))
-            out.append(f"     {client}  →  {wanted}")
+            sig = (client_sig.get(client) or {}).get("signal_dbm")
+            vendor = _mac_vendor(enricher, client)
+            bits = []
+            if sig is not None:
+                bits.append(f"{sig} dBm {_signal_word(sig)}")
+            if vendor:
+                bits.append(vendor)
+            tail = f"   ({', '.join(bits)})" if bits else ""
+            out.append(f"     {client}  →  {wanted}{tail}")
 
     handshakes = wifi.get("handshakes") or []
     if handshakes:
         crackable = [h for h in handshakes if h["crackable"] or h["pmkid"]]
         out.append("")
-        out.append(f"  WPA handshakes  {len(handshakes)} captured"
-                   + (f", {len(crackable)} with enough to crack offline"
+        out.append(f"  WPA handshakes  {len(handshakes):,} captured"
+                   + (f", {len(crackable):,} with enough to crack offline"
                       if crackable else ""))
         for h in sorted(handshakes,
-                        key=lambda h: -(h["crackable"] + h["pmkid"]))[:8]:
+                        key=lambda h: -(h["crackable"] + h["pmkid"]))[:n]:
             msgs = "".join(f"M{m}" for m in h["messages"])
             tags = []
             if h["pmkid"]:
@@ -2156,21 +2408,61 @@ def _wireless(stats) -> List[str]:
             "OFFLINE, not the passphrase itself — a PMKID or a nonce+MIC pair "
             "(M1+M2) is what a cracker feeds. Capture is not compromise; it "
             "is the step before it.",
-            indent="                 ",
+            indent=pad,
         )
 
     deauths = wifi.get("deauths") or {}
     if deauths.get("total"):
+        sources = deauths.get("sources") or []
+        flooders = [src for src in sources if src.get("flood")]
         out.append("")
-        out.append(f"  deauth / disassoc  {deauths['total']:,} frame(s)")
-        for (src, dst), count in deauths.get("pairs", [])[:5]:
-            out.append(f"     {count:>6,}  {src} → {dst}")
+        head = (f"  deauth / disassoc  {deauths['total']:,} frame(s) from "
+                f"{_plural(len(sources), 'station')}")
+        if deauths.get("flood"):
+            head += (f"   ← FLOOD — {_plural(len(flooders), 'station')} "
+                     "consistent with a deauth attack")
+        out.append(head)
+        if sources:
+            out.append("     by source — the station doing the sending:")
+            for src in sources[:n]:
+                flag = "  ← flood" if src.get("flood") else ""
+                vendor = _mac_vendor(enricher, src["src"])
+                vtag = f" [{vendor}]" if vendor else ""
+                out.append(f"       {src['count']:>9,}  {src['src']}{vtag}  → "
+                           f"{_plural(src['targets'], 'target')}{flag}")
+        pairs = deauths.get("pairs", [])
+        if pairs:
+            out.append("     by target pair:")
+            for p in pairs[:n]:
+                rate = p.get("rate_per_s")
+                rate_s = f"  @ {rate:,.0f}/s" if rate else ""
+                flag = "  ← flood" if p.get("flood") else ""
+                out.append(f"       {p['count']:>9,}  {p['src']} → {p['dst']}"
+                           f"{rate_s}{flag}")
         out += _wrap(
             "a few of these are normal — a roam, a shutdown. A flood is the "
             "classic Wi-Fi denial-of-service, and the opening move of an "
-            "evil-twin or handshake-capture attack. The count is a lead to "
-            "confirm against its rate and targets, not a verdict.",
-            indent="                 ",
+            "evil-twin or handshake-capture attack. A source or pair is "
+            "flagged a flood on a high sustained rate, or a count no roam "
+            "could explain; the flag is still a lead to confirm against the "
+            "targets, not a verdict.",
+            indent=pad,
+        )
+
+    late = wifi.get("late_aps") or []
+    if late:
+        out.append("")
+        out.append(f"  late arrivals  {len(late):,} access point(s) first seen "
+                   "in the last tenth of the capture")
+        for a in late[:n]:
+            name = a.get("ssid") or "<hidden>"
+            out.append(f"     {a['bssid']}  {name}")
+        out += _wrap(
+            "an access point that only appears late is one stood up during the "
+            "capture — a new device, or a rogue/evil twin brought online. This "
+            "capture's clock is often out of order, so timing is approximate; "
+            "treat it as a lead, not a timestamp.",
+            indent=pad,
         )
     return out
 

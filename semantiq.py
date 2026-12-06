@@ -50,7 +50,12 @@ from core.redact import passthrough, redact_secrets
 from core.score import run
 from ontology import ONTOLOGIES
 from out import collect_advisories
-from out.inventory import build_inventory, render_inventory
+from out.inventory import (
+    build_inventory,
+    focus_wireless,
+    render_inventory,
+    render_wireless_inventory,
+)
 from out.narrate import narrate
 from out.report import render
 from out.sinks import ship_to_soc, write_filters, write_json, write_wireshark
@@ -194,9 +199,6 @@ def cmd_read(args: argparse.Namespace) -> int:
     series = list(group_into_series(
         observations(), min_observations=2, min_by_domain=_pruning_floors()
     ))
-    if not series:
-        print("no observations — nothing in the capture could be decoded", file=sys.stderr)
-        return 1
 
     # The content pass counts its own observations, and the native reader
     # cannot know about them. Merged here rather than inside the shared tail,
@@ -205,9 +207,48 @@ def cmd_read(args: argparse.Namespace) -> int:
     if tshark_source is not None:
         stats["http"] = tshark_source.stats["observations"]
 
+    # No scored channel does NOT mean nothing was decoded. A monitor-mode
+    # Wi-Fi capture is almost entirely management and control frames that
+    # carry no IP — yet the beacons, probe requests, deauthentications and WPA
+    # handshakes in them are exactly what a protected network leaks, and the
+    # narrator has a whole WIRELESS section for them. The same is true of an
+    # ARP/NDP hardware-conflict with no scored flow. Bail only when there is
+    # genuinely nothing left to narrate.
+    if not series and not _capture_level_facts(stats):
+        frames = int(stats.get("frames") or 0)
+        if frames:
+            print(f"no observations — read {frames:,} frame(s), but none "
+                  "carried anything this tool decodes (no IP traffic, and no "
+                  "readable 802.11 management frames)", file=sys.stderr)
+        else:
+            print("no observations — nothing in the capture could be decoded",
+                  file=sys.stderr)
+        return 1
+
     return _analyse_and_report(
         args, series, stats, redactor, source_name=path.name,
     )
+
+
+def _capture_level_facts(stats) -> bool:
+    """Whether the capture yielded facts the report can narrate with no scored
+    channel at all.
+
+    A monitor-mode Wi-Fi capture produces no IP observations yet a full
+    WIRELESS section (access points in the air, the networks devices are
+    probing for, deauth floods, captured handshakes); an ARP/NDP capture can
+    surface a hardware-address conflict with no scored flow. Each is a real
+    answer to "what is in this file", so none should be dismissed as "nothing
+    decoded" just because it crossed no behavioural threshold.
+    """
+    stats = stats or {}
+    wifi = stats.get("wireless") or {}
+    if (wifi.get("aps") or wifi.get("probes") or wifi.get("handshakes")
+            or (wifi.get("deauths") or {}).get("total")):
+        return True
+    if (stats.get("neighbors") or {}).get("conflicts"):
+        return True
+    return False
 
 
 
@@ -354,8 +395,12 @@ def _analyse_and_report(args, series, stats, redactor, source_name: str) -> int:
             "unaffected. Pass --baseline and run over known-good traffic first."
         )
 
-    # `now` is the capture's end time, not wall-clock — see Context.now.
-    capture_end = max((s.end or 0.0) for s in series)
+    # `now` is the capture's end time, not wall-clock — see Context.now. A
+    # capture that produced only capture-level facts (a Wi-Fi monitor view, an
+    # ARP conflict) has no scored series to take a time from; 0.0 leaves the
+    # time-relative narration (timeline, rarity windows) to no-op, which the
+    # sections already handle, rather than crashing on max() of an empty seq.
+    capture_end = max((s.end or 0.0) for s in series) if series else 0.0
     ctx = Context(
         now=capture_end,
         baseline=baseline,
@@ -367,6 +412,22 @@ def _analyse_and_report(args, series, stats, redactor, source_name: str) -> int:
         warm_up = baseline.warm_up_notice(now=capture_end)
 
     findings, evidences = run(series, ONTOLOGIES, ctx)
+
+    # Built once and shared: the narration and the wireless inventory both
+    # name MACs by vendor from the same loaded OUI dataset (--enrich-oui).
+    enricher = _build_enricher(args)
+
+    # The wireless report, whole for the exports (--json, --wifi-csv) and for
+    # the capture-wide summary, and optionally focused to one SSID/BSSID for
+    # the on-screen narration and inventory (--wifi-ssid / --wifi-bssid).
+    wireless_full = (stats or {}).get("wireless")
+    wireless_view = focus_wireless(
+        wireless_full, getattr(args, "wifi_ssid", None),
+        getattr(args, "wifi_bssid", None))
+    stats_view = stats
+    if wireless_view is not wireless_full:
+        stats_view = dict(stats or {})
+        stats_view["wireless"] = wireless_view
 
     # Explanations are attached to findings before rendering, so a verified
     # narrative prints beneath the evidence that justifies it rather than in
@@ -398,16 +459,31 @@ def _analyse_and_report(args, series, stats, redactor, source_name: str) -> int:
     narration_text = ""
     if not args.no_narrative:
         narration_text = narrate(
-            series, evidences, findings, stats=stats, redactor=redactor,
+            series, evidences, findings, stats=stats_view, redactor=redactor,
             source_name=source_name, top_n=args.top, trace=args.trace,
             glossary=getattr(args, "glossary", False),
-            enricher=_build_enricher(args),
+            enricher=enricher,
         )
         print(narration_text)
 
+    # Inventory is reconnaissance output, not findings — rendered once here so
+    # the same text feeds the terminal, the HTML page and (for Wi-Fi) nothing
+    # else needs to recompute it. The host table and the complete 802.11
+    # enumeration are separate blocks: one is keyed on IP hosts, the other on
+    # the capture's wireless facts.
+    inventory = build_inventory(series)
+    host_inv_text = render_inventory(inventory) if inventory.hosts else ""
+    wifi_inv_text = (render_wireless_inventory(wireless_view, enricher)
+                     if wireless_view else "")
+
     if getattr(args, "html", None):
         from out.html import render_html
-        page = render_html(report_text, narration_text,
+        html_body = narration_text
+        if not args.no_inventory:
+            for block in (host_inv_text, wifi_inv_text):
+                if block:
+                    html_body += "\n" + block
+        page = render_html(report_text, html_body,
                            source_name=source_name,
                            title=f"semantiQ — {source_name}")
         Path(args.html).write_text(page, encoding="utf-8")
@@ -421,16 +497,25 @@ def _analyse_and_report(args, series, stats, redactor, source_name: str) -> int:
         _explain_capture(args, series, evidences, findings, stats, redactor,
                          source_name)
 
-    # Inventory is reconnaissance output, not findings — printed after them
-    # and suppressible, because on a large capture it is the longer half.
-    inventory = build_inventory(series)
-    if inventory.hosts and not args.no_inventory:
-        print(render_inventory(inventory))
+    # Printed after the findings and suppressible, because on a large capture
+    # it is the longer half. Built above so HTML carries the same text.
+    if not args.no_inventory:
+        if host_inv_text:
+            print(host_inv_text)
+        if wifi_inv_text:
+            print(wifi_inv_text)
 
     if args.json:
+        # The export is the COMPLETE picture, never the --wifi-ssid focus:
+        # a focused view is for reading, the file is for keeping everything.
         write_json(Path(args.json), findings, evidences, redactor=redactor,
-                   inventory=inventory)
+                   inventory=inventory, wireless=wireless_full)
         print(f"\nwrote {args.json}", file=sys.stderr)
+    if getattr(args, "wifi_csv", None) and wireless_full:
+        from out.sinks import write_wifi_csv
+        rows = write_wifi_csv(Path(args.wifi_csv), wireless_full, enricher)
+        print(f"wrote {args.wifi_csv} ({rows} access point(s))",
+              file=sys.stderr)
     if getattr(args, "wireshark_lua", None):
         from out.wiresharklua import write_lua_annotations
         annotated, skipped = write_lua_annotations(
@@ -1214,6 +1299,21 @@ def main(argv=None) -> int:
              "Wireshark plugin (wireshark/semantiq.lua): inside Wireshark, "
              "filter on semantiq.severity, add semantiq.title as a column, "
              "and read each packet's verdicts in its protocol tree",
+    )
+    read.add_argument(
+        "--wifi-csv", metavar="PATH",
+        help="write the full access-point table (every BSSID: SSID, security, "
+             "PMF, band/channel, signal, clients, WPS, generation, beacons, "
+             "vendor) as CSV for a spreadsheet",
+    )
+    read.add_argument(
+        "--wifi-ssid", metavar="NAME",
+        help="focus the wireless sections on access points whose SSID contains "
+             "NAME (case-insensitive); the capture-wide summary is unchanged",
+    )
+    read.add_argument(
+        "--wifi-bssid", metavar="MAC",
+        help="focus the wireless sections on one access point by BSSID",
     )
     read.add_argument("--colorfilters", help="write a Wireshark colorfilters file")
     read.add_argument("--filters", help="write plain display filters, one per line")

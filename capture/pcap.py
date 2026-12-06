@@ -321,7 +321,13 @@ class PcapSource(CaptureSource):
         if linktype in (LINKTYPE_IEEE802_11, LINKTYPE_IEEE802_11_RADIOTAP):
             dot11 = dot11_frame(linktype, frame)
             if dot11 is not None:
-                self._wifi.observe(dot11)
+                # Hand over the radiotap header (signal, channel) as a zero-copy
+                # view: its length is the part of the frame the 802.11 payload
+                # does not occupy. The Wi-Fi layer parses it only for the frames
+                # it keeps, so the control-frame bulk pays nothing.
+                radiotap = (memoryview(frame)[:len(frame) - len(dot11)]
+                            if linktype == LINKTYPE_IEEE802_11_RADIOTAP else b"")
+                self._wifi.observe(dot11, radiotap=radiotap, ts=ts)
 
         packet = decode_ip(linktype, frame)
         if packet is None:

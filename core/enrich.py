@@ -218,11 +218,20 @@ class Enricher:
     def load_oui_manuf(self, path: Path | str) -> int:
         """Wireshark's `manuf` file (or IEEE oui.csv): MAC prefix -> vendor.
 
-        The `manuf` format is `prefix<ws>short[<ws>long]`, prefix either a
-        24-bit `XX:XX:XX` or a longer `XX:XX:XX:XX:XX:XX/NN` for the smaller
-        MA-M (28-bit) and MA-S (36-bit) blocks. The long name wins when
-        present; the short name is the fallback. A leading-# comment and the
-        occasional blank line are skipped.
+        Two layouts are accepted, told apart by whether the line is
+        tab-separated:
+
+          * Wireshark `manuf` — `prefix<TAB>short[<TAB>long]`. The long name
+            wins when present; the short name is the fallback.
+          * nmap `nmap-mac-prefixes` / IEEE — `prefix<space>vendor name`,
+            where the vendor name runs to the end of the line and may contain
+            spaces. Splitting this on whitespace into short/long would keep
+            only the last word ("Cisco Systems, Inc" → "Inc"), so a
+            space-separated line is taken as prefix + whole remainder.
+
+        The prefix is a 24-bit `XX:XX:XX` (or bare `XXXXXX`), or a longer
+        `XX:XX:XX:XX:XX:XX/NN` for the smaller MA-M (28-bit) and MA-S (36-bit)
+        blocks. A leading-# comment and the occasional blank line are skipped.
         """
         path = Path(path)
         rows = 0
@@ -231,11 +240,18 @@ class Enricher:
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
-                parts = line.split("\t") if "\t" in line else line.split(None, 2)
-                if len(parts) < 2:
-                    continue
-                prefix, short = parts[0], parts[1]
-                vendor = parts[2].strip() if len(parts) >= 3 else short.strip()
+                if "\t" in line:
+                    parts = line.split("\t")
+                    if len(parts) < 2:
+                        continue
+                    prefix = parts[0]
+                    vendor = (parts[2] if len(parts) >= 3 and parts[2]
+                              else parts[1]).strip()
+                else:
+                    parts = line.split(None, 1)   # prefix + whole vendor name
+                    if len(parts) < 2:
+                        continue
+                    prefix, vendor = parts[0], parts[1].strip()
                 digits = self._oui_key(prefix)
                 if digits is None:
                     continue

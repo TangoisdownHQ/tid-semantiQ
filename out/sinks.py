@@ -17,7 +17,46 @@ from typing import Mapping, Sequence
 
 from core.model import Evidence, Finding, Severity
 
-__all__ = ["write_json", "write_wireshark", "ship_to_soc", "soc_event"]
+__all__ = ["write_json", "write_wireshark", "ship_to_soc", "soc_event",
+           "write_wifi_csv"]
+
+
+def write_wifi_csv(path: Path, wireless, enricher=None) -> int:
+    """The full access-point table as CSV, one row per BSSID.
+
+    Everything the WIRELESS INVENTORY shows, in a form a spreadsheet or a
+    follow-on script can sort and filter: SSID, security, PMF, band/channel,
+    signal, client count, WPS, generation, beacon count and (when an OUI set
+    is loaded) hardware vendor. Returns the number of rows written.
+    """
+    import csv
+    aps = (wireless or {}).get("aps") or {}
+
+    def vendor(mac):
+        if enricher is not None and getattr(enricher, "loaded", False):
+            return enricher.lookup_mac(mac) or ""
+        return ""
+
+    cols = ["bssid", "ssid", "security", "pmf", "band", "channel",
+            "signal_dbm", "signal_mean", "clients", "wps", "generation",
+            "beacons", "vendor", "open"]
+    rows = 0
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(cols)
+        for bssid, ap in sorted(aps.items(),
+                                key=lambda kv: -kv[1].get("beacons", 0)):
+            writer.writerow([
+                bssid, ap.get("ssid") or "", ap.get("security") or "",
+                ap.get("pmf") or "", ap.get("band") or "", ap.get("channel") or "",
+                ap.get("signal_dbm") if ap.get("signal_dbm") is not None else "",
+                ap.get("signal_mean") if ap.get("signal_mean") is not None else "",
+                ap.get("clients") or 0, int(bool(ap.get("wps"))),
+                ap.get("generation") or "", ap.get("beacons") or 0,
+                vendor(bssid), int(bool(ap.get("open"))),
+            ])
+            rows += 1
+    return rows
 
 
 # --------------------------------------------------------------------------
@@ -31,6 +70,7 @@ def write_json(
     evidences: Sequence[Evidence],
     redactor=None,
     inventory=None,
+    wireless=None,
 ) -> None:
     """Findings plus the measurements for EVERY channel, including the ones
     that produced nothing.
@@ -39,6 +79,11 @@ def write_json(
     scored channels is a different claim from "no findings" because the
     parser dropped the traffic, and the operator cannot tell them apart from
     a report alone.
+
+    The `wireless` block, when present, is the COMPLETE 802.11 picture — every
+    access point, open network, probing client, handshake and deauth source,
+    not the top-N the narration shows. This file is the way to see all of it:
+    `jq '.wireless.aps' out.json`, `jq '.wireless.open_networks'`, and so on.
 
     Redaction defaults ON. This file is the one most likely to be attached to
     a bug report, and it is where the extracted tokens and cookies would
@@ -53,6 +98,7 @@ def write_json(
                 "findings": [f.to_json(redactor=redactor) for f in findings],
                 "channels": [e.to_ledger(redactor=redactor) for e in evidences],
                 "inventory": inventory.to_json() if inventory else None,
+                "wireless": wireless or None,
             },
             indent=2,
         )

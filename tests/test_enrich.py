@@ -307,6 +307,68 @@ def test_glossary_covers_mac_vendor():
     assert "MAC / OUI vendor" in found
 
 
+def test_oui_loader_handles_both_manuf_and_nmap_formats():
+    """A tab-separated Wireshark `manuf` line keeps its long name; a space-
+    separated nmap/IEEE line keeps its WHOLE multi-word vendor (the old
+    split-into-short+long kept only the last word, 'Cisco Systems' -> 'Systems').
+    """
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        manuf = tmp / "manuf"
+        manuf.write_text("00:00:0c\tCisco\tCisco Systems, Inc\n"
+                         "28:25:5f\tHumax\tHumax Networks\n")
+        e1 = Enricher()
+        e1.load_oui_manuf(manuf)
+        assert e1.lookup_mac("00:00:0c:11:22:33") == "Cisco Systems, Inc"
+        assert e1.lookup_mac("28:25:5f:eb:92:bc") == "Humax Networks"
+
+        nmap = tmp / "nmap-mac-prefixes"
+        nmap.write_text("# a comment\n"
+                        "AC8FA9 Nokia Solutions and Networks GmbH & KG\n"
+                        "CC6A10 The Chamberlain Group\n")
+        e2 = Enricher()
+        e2.load_oui_manuf(nmap)
+        assert e2.lookup_mac("ac:8f:a9:41:d9:b8") == \
+            "Nokia Solutions and Networks GmbH & KG"
+        assert e2.lookup_mac("cc:6a:10:3e:38:d3") == "The Chamberlain Group"
+        # A randomised (locally-administered) MAC still names no vendor.
+        assert e2.lookup_mac("b2:09:d0:86:a2:82") is None
+
+
+def test_wifi_tables_name_vendors_when_oui_loaded():
+    """The WIRELESS INVENTORY and narration name a BSSID and a deauth source
+    by hardware vendor once an OUI set is loaded, and leave a randomised MAC
+    unlabelled."""
+    from out.inventory import render_wireless_inventory
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "manuf"
+        path.write_text("28:25:5f\tHumax\tHumax Networks\n"
+                        "ac:8f:a9\tNokia\tNokia Networks\n")
+        enricher = Enricher()
+        enricher.load_oui_manuf(path)
+    wireless = {
+        "aps": {"28:25:5f:eb:92:bc": {"ssid": "ATTFpynvPF", "beacons": 100,
+                                      "channel": 149, "band": "5 GHz",
+                                      "open": False, "signal_dbm": -40,
+                                      "signal_mean": -45},
+                "b2:09:d0:86:a2:82": {"ssid": "Virtual", "beacons": 50,
+                                      "channel": 36, "band": "5 GHz",
+                                      "open": False, "signal_dbm": -30,
+                                      "signal_mean": -33}},
+        "open_networks": [], "multi_bssid": [],
+        "deauths": {"total": 300, "pairs": [], "flood": True,
+                    "sources": [{"src": "ac:8f:a9:41:d9:b8", "count": 300,
+                                 "targets": 2, "flood": True}]},
+        "summary": {"aps": 2, "open": 0, "clients": 0},
+    }
+    text = render_wireless_inventory(wireless, enricher)
+    assert "Humax Networks" in text                    # real OUI named
+    assert "Nokia Networks" in text                    # attacker named
+    # The virtual/randomised BSSID is present but carries no vendor label.
+    assert "b2:09:d0:86:a2:82" in text
+    assert "Virtual" in text
+
+
 def _run_all():
     import traceback
 

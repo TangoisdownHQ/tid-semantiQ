@@ -124,6 +124,10 @@ def test_payload_decoders_never_raise():
         ("quic_info", D.quic_info),
         ("record_shape", record_shape),
         ("WifiMonitor.observe", WifiMonitor().observe),
+        # The same frame handed in as its own radiotap header, so the signal/
+        # channel parse is driven off hostile bytes too, with a timestamp.
+        ("WifiMonitor.observe/radiotap",
+         lambda b: WifiMonitor().observe(b, radiotap=b, ts=1.0)),
         ("ent.rdp_cookie", _ENT.rdp_cookie),
         ("ent.smb_info", _ENT.smb_info),
         ("ent.kerberos_message", _ENT.kerberos_message),
@@ -153,6 +157,11 @@ def test_linktyped_decoders_never_raise():
                          lambda b, lt=linktype: D.arp_info(lt, b), cases)
         _assert_no_raise(f"dot11_frame/{linktype}",
                          lambda b, lt=linktype: D.dot11_frame(lt, b), cases)
+    # radiotap_info walks a length-prefixed, self-describing header off hostile
+    # bytes; it must return {} rather than raise on any of them.
+    _assert_no_raise("radiotap_info", D.radiotap_info, cases)
+    _assert_no_raise("radiotap_info/memoryview",
+                     lambda b: D.radiotap_info(memoryview(b)), cases)
 
 
 def test_icmp_and_ndp_never_raise():

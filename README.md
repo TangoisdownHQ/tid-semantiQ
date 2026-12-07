@@ -32,7 +32,7 @@ dependency.
 
 ## Status
 
-**v0.1, working end-to-end.** 724 tests pass.
+**v0.1, working end-to-end.** 751 tests pass.
 
 - **Observation report** — the default output, and the point of the tool. A
   plain-language account of the capture, a timeline, conversations resolved to
@@ -160,6 +160,30 @@ dependency.
   analysis path, no invented capture format.
 - **Three input formats**: pcap/pcapng, pcap + TLS keylog, and **HAR** from
   Burp / mitmproxy / browser devtools — no capture or keys needed.
+- **Interface report** (`semantiq.py interfaces`) — the first thing to run on
+  a freshly cloned host: *what can I capture on, and is capture even possible
+  here?* It reads every interface **passively from `/sys/class/net`** — state,
+  link, MAC, MTU and the kernel's byte counters — so **nothing is put on the
+  wire**; by default it also runs a `dumpcap -D` probe that opens the devices
+  to confirm the capture program sees them but still transmits nothing
+  (`--no-probe` skips even that, the quietest mode). It flags monitor-mode and
+  promiscuous interfaces, says whether capture works without root, separates
+  real NICs from the veth/bridge/VM-tap plumbing, and prints the exact `live`
+  command to run next — naming **loopback as the safe default**, carrying a
+  per-NIC **readiness** note (link speed, the snaplen/tier it implies, the
+  Wi-Fi monitor-mode caveat), and repeating, per interface, that a shared
+  segment carries other people's traffic. A read, never a capture; `--json`
+  for the machine-readable inventory. **`--watch N`** turns it into a passive
+  change detector: it re-reads sysfs every *N* seconds and prints only the
+  transitions — an interface going **promiscuous** or into **monitor mode**
+  (what "someone started sniffing here" looks like with no packet sent), a new
+  tap or NIC, a carrier flap.
+- **Host dossier** (`semantiq.py host`) — the sibling question: *what does this
+  host already know?* Read passively from `/proc` and `/sys` with no packet
+  sent and nothing scanned: this host's own addresses and MACs, the neighbours
+  it has resolved (ARP/ND cache), its default gateway and DNS resolvers, and
+  the TCP/UDP ports it is **listening on** — its own attack surface as the
+  kernel sees it. `--json` for the structured form.
 - **Live capture** (`semantiq.py live <iface>`) — capture from an interface
   and interpret it exactly as a file. The tool **never needs root**: dumpcap
   already holds `CAP_NET_RAW` and is written to be run privileged, so the
@@ -168,8 +192,17 @@ dependency.
   come from, so every parser behaves identically live and from disk. The
   interface is always named by the operator — the tool will not guess one,
   because a loopback capture and a capture on a shared segment are different
-  acts in law. Bound with `--duration` / `--frames`, or Ctrl-C, which stops
-  the capture and reports what was seen rather than discarding it.
+  acts in law; **`live auto`** keeps that rule by *proposing* the busiest
+  physical NIC and having you confirm the named choice rather than guessing
+  silently. The capture now also **knows the host it runs on**: it states its
+  own vantage (`eth0, 10.0.0.5`), labels conversations relative to it, and —
+  the one thing a blind capture cannot — warns when **none of the traffic
+  involves this host**, i.e. you are on a mirror, tap or monitor interface
+  watching other people. **`--exclude-self-session`** drops your own SSH
+  session (from `$SSH_CONNECTION`) so the report does not record your
+  keystrokes, and the report is **stamped with its provenance** — vantage,
+  kernel, capture time. Bound with `--duration` / `--frames`, or Ctrl-C, which
+  stops the capture and reports what was seen rather than discarding it.
 - **Wi-Fi / 802.11 captures** — a monitor-mode capture arrives as
   radiotap-wrapped 802.11 frames, not Ethernet; both are now decoded, so the
   IP traffic inside a data frame flows through the whole stack like any other
@@ -447,7 +480,7 @@ python3 semantiq.py read capture.pcap --trace 5
 python3 semantiq.py read capture.pcap --investigate 3
 
 # tests, and synthetic captures to try it on
-for t in tests/test_*.py; do PYTHONPATH=. python3 "$t"; done   # 724 tests
+for t in tests/test_*.py; do PYTHONPATH=. python3 "$t"; done   # 751 tests
 
 # measure detection-per-jitter + false positives against the real scorer
 python3 tools/calibrate.py

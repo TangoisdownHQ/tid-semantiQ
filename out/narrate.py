@@ -291,7 +291,16 @@ def _overview(series, stats, source_name) -> List[str]:
     first, last = (min(starts), max(ends)) if starts else (0.0, 0.0)
 
     if source_name:
-        out.append(f"  file        {source_name}")
+        out.append(f"  source      {source_name}")
+    # Provenance: where and on what this capture was taken, stamped from the
+    # host identity when one is present (live capture). A saved report should
+    # record its own vantage, not just its contents.
+    identity = (stats or {}).get("host_identity")
+    if identity is not None:
+        out.append(f"  vantage     {identity.summary()}")
+        if identity.kernel:
+            out.append(f"  host        {identity.kernel}")
+        out.append(f"  captured    {_when(identity.captured_at)} (wall clock)")
     if stats:
         frames = int(stats.get("frames") or 0)
         decoded = int(stats.get("decoded") or 0)
@@ -1933,7 +1942,35 @@ def _verdict(series, stats, names) -> List[str]:
             crypt = "; cleartext"
 
     out += _wrap(f"This is {actor}{dest}{_span_clause(span)}{proto}{crypt}.")
+
+    # Vantage — only when the capture knows the host it was taken on (a live
+    # capture carries a host_identity; a file read does not). It answers the
+    # one question a blind capture cannot: is this host even a party to the
+    # traffic, or is it watching other people's?
+    identity = stats.get("host_identity")
+    if identity is not None:
+        ip_endpoints = {v for v in (inits | resps) if _looks_like_ip(v)}
+        if ip_endpoints and not any(identity.owns(v) for v in ip_endpoints):
+            out += _wrap(
+                f"None of this traffic involves this host ({identity.summary()}) "
+                "— every address in it belongs to someone else. This is a "
+                "mirror, tap or monitor vantage: you are observing other "
+                "parties' communications, which most jurisdictions govern "
+                "differently from capturing your own.")
+        elif ip_endpoints:
+            out += _wrap(
+                f"Captured from {identity.summary()}; this host is a party to "
+                "the traffic, and directions below are relative to it.")
     return out
+
+
+def _looks_like_ip(value: str) -> bool:
+    import ipaddress
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
 
 
 def _span_clause(span: float) -> str:

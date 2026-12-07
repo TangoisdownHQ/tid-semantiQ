@@ -33,10 +33,14 @@ sys.path.insert(0, str(ROOT))
 
 from capture.live import (
     CaptureUnavailable,
+    Interface,
     LiveSource,
     available_tools,
+    capture_readiness,
+    inventory_interfaces,
     list_interfaces,
     preflight,
+    render_interfaces,
 )
 from capture.pcap import PcapSource
 from capture.pcapfile import LINKTYPE_ETHERNET, read_stream
@@ -371,6 +375,183 @@ def test_a_numeric_interface_index_is_never_rejected():
         # only acceptable failure here is "no capture program", never
         # "no interface named"
         assert "no interface named" not in str(error), error
+
+
+# --------------------------------------------------------------------------
+# interface inventory — the "what can I capture on" starter report
+# --------------------------------------------------------------------------
+
+
+def _iface(name, **kw):
+    """An Interface with sensible defaults, so a test states only what it
+    exercises."""
+    base = dict(
+        name=name, kind="ethernet", operstate="up", is_up=True, carrier=True,
+        mac="52:54:00:00:00:01", mtu=1500, is_wireless=False, is_monitor=False,
+        is_loopback=False, is_physical=True, promisc=False,
+        rx_bytes=0, tx_bytes=0, rx_packets=0, tx_packets=0, arphrd=1,
+        offered=True,
+    )
+    base.update(kw)
+    return Interface(**base)
+
+
+def test_inventory_reads_loopback_passively():
+    """On any Linux host loopback exists; the inventory must find it, classify
+    it as loopback, and never need a probe to do so."""
+    if "lo" not in list_interfaces():
+        return
+    interfaces, _extras = inventory_interfaces(probe=False)
+    names = [i.name for i in interfaces]
+    assert "lo" in names, names
+    lo = next(i for i in interfaces if i.name == "lo")
+    assert lo.is_loopback, lo
+    assert lo.kind == "loopback", lo
+    # read passively: no probe ran, so nothing was reported as "offered"
+    assert lo.offered is False, lo
+
+
+def test_probe_false_runs_no_tool_and_yields_no_extras():
+    """probe=False is the quietest mode: it opens no device and shells out to
+    nothing, so there are never capture-tool-only pseudo-interfaces."""
+    interfaces, extras = inventory_interfaces(probe=False)
+    assert extras == [], extras
+    assert all(i.offered is False for i in interfaces)
+
+
+def test_report_names_loopback_as_the_safe_default():
+    report = render_interfaces(
+        [_iface("lo", kind="loopback", is_loopback=True, is_physical=False,
+                mac="00:00:00:00:00:00", mtu=65536)],
+        extras=[], probed=True, host="testbox")
+    assert "lo" in report
+    assert "safe default" in report
+    assert "semantiq.py live lo" in report
+    assert "testbox" in report
+
+
+def test_report_caps_next_commands_and_collapses_the_rest():
+    """A host with many up interfaces must not print a command per interface —
+    loopback plus the busiest physical NICs, then a single collapsed count."""
+    interfaces = [_iface("lo", kind="loopback", is_loopback=True, is_physical=False)]
+    interfaces += [_iface(f"eth{n}", rx_bytes=n * 1000, tx_bytes=0)
+                   for n in range(6)]
+    interfaces += [_iface(f"veth{n}", is_physical=False) for n in range(10)]
+    report = render_interfaces(interfaces, extras=[], probed=True)
+    nxt = report.split("next:", 1)[1]
+    # at most 3 physical NIC commands are spelled out, plus loopback — counted
+    # as indented command lines, so the one example in the collapse line (which
+    # is parenthetical, not a recommendation) does not inflate the total
+    spelled = [ln for ln in nxt.splitlines()
+               if ln.strip().startswith("python3 semantiq.py live")]
+    assert len(spelled) <= 4, (spelled, nxt)
+    # busiest physical NIC (eth5) is ranked first of the physical ones
+    assert "live eth5" in nxt, nxt
+    assert "more interface" in nxt, nxt
+
+
+def test_monitor_mode_interface_is_flagged_and_not_recommended():
+    mon = _iface("wlan0mon", kind="wireless", is_wireless=True, is_monitor=True)
+    report = render_interfaces([mon], extras=[], probed=True)
+    assert "wireless*" in report, report
+    assert "monitor mode" in report
+    assert "different law" in report
+    # a monitor interface is never offered as a plain live-capture target
+    assert "semantiq.py live wlan0mon" not in report
+
+
+def test_report_without_a_capture_tool_tells_you_to_install_one():
+    """When no capture program is present the report leads the 'next' step
+    with the install instruction rather than a command that cannot run."""
+    import capture.live as live
+
+    saved = live.available_tools
+    try:
+        live.available_tools = lambda: []
+        report = render_interfaces([_iface("lo", is_loopback=True)],
+                                   extras=[], probed=True)
+    finally:
+        live.available_tools = saved
+    assert "install a capture program" in report, report
+
+
+def test_capture_readiness_reports_present_tools():
+    tools, note = capture_readiness()
+    assert tools == available_tools()
+    assert isinstance(note, str)
+
+
+def test_the_inventory_puts_nothing_on_the_wire():
+    """The gathering reads sysfs and, at most, runs a -D listing. It must not
+    open a raw socket or transmit — the whole point of 'discreet'."""
+    import inspect
+
+    import capture.live as live
+
+    src = inspect.getsource(live._describe_one) + inspect.getsource(
+        live._sys_read) + inspect.getsource(live.inventory_interfaces)
+    for forbidden in ("socket", "sendto", "connect(", "AF_PACKET", "SOCK_RAW"):
+        assert forbidden not in src, forbidden
+    assert "/sys/class/net" in inspect.getsource(live)
+
+
+# --------------------------------------------------------------------------
+# interface selection, change diffing, readiness — the live-aware helpers
+# --------------------------------------------------------------------------
+
+
+def test_auto_chooses_the_busiest_physical_nic():
+    from capture.live import choose_capture_interface
+
+    interfaces = [
+        _iface("lo", kind="loopback", is_loopback=True, is_physical=False),
+        _iface("eth0", rx_bytes=100, tx_bytes=0),
+        _iface("eth1", rx_bytes=9_000_000, tx_bytes=1_000),   # busiest
+        _iface("eth2", is_up=False, carrier=False),           # down — skipped
+        _iface("veth9", is_physical=False, rx_bytes=10**9),   # virtual — skipped
+    ]
+    assert choose_capture_interface(interfaces).name == "eth1"
+
+
+def test_auto_falls_back_to_loopback_then_nothing():
+    from capture.live import choose_capture_interface
+
+    only_lo = [_iface("lo", kind="loopback", is_loopback=True,
+                      is_physical=False)]
+    assert choose_capture_interface(only_lo).name == "lo"
+    assert choose_capture_interface([]) is None
+
+
+def test_diff_flags_promiscuous_and_monitor_transitions():
+    from capture.live import diff_interfaces
+
+    before = [_iface("eth0"), _iface("wlan0", kind="wireless", is_wireless=True)]
+    after = [
+        _iface("eth0", promisc=True),                         # someone sniffing
+        _iface("wlan0mon", kind="wireless", is_wireless=True,
+               is_monitor=True),                              # new monitor iface
+    ]
+    events = diff_interfaces(before, after)
+    joined = " | ".join(events)
+    assert "eth0 promiscuous mode ON" in joined, joined
+    assert "wlan0 removed" in joined, joined
+    assert "wlan0mon appeared" in joined and "MONITOR MODE" in joined, joined
+
+
+def test_diff_is_empty_when_nothing_changed():
+    from capture.live import diff_interfaces
+
+    snap = [_iface("eth0"), _iface("lo", is_loopback=True)]
+    assert diff_interfaces(snap, list(snap)) == []
+
+
+def test_capture_advice_warns_on_wifi_and_promisc():
+    from capture.live import capture_advice
+
+    wifi = capture_advice(_iface("wlan0x", kind="wireless", is_wireless=True))
+    assert any("monitor-mode" in n for n in wifi), wifi
+    sniffed = capture_advice(_iface("eth0x", promisc=True))
+    assert any("promiscuous" in n for n in sniffed), sniffed
 
 
 def _run_all():

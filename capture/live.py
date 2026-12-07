@@ -30,6 +30,7 @@ identically live and from a file. There is no second implementation to drift.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import shutil
@@ -43,7 +44,9 @@ from capture.pcap import PcapSource
 from capture.pcapfile import read_stream
 
 __all__ = ["LiveSource", "CaptureUnavailable", "available_tools",
-           "list_interfaces"]
+           "list_interfaces", "Interface", "inventory_interfaces",
+           "capture_readiness", "render_interfaces", "choose_capture_interface",
+           "capture_advice", "diff_interfaces"]
 
 
 class CaptureUnavailable(RuntimeError):
@@ -100,6 +103,425 @@ def _interfaces_via_tool() -> List[str]:
         if match:
             names.append(match.group(1))
     return names
+
+
+# --------------------------------------------------------------------------
+# Reading the host's interfaces — the "what can I capture on" report.
+#
+# THIS IS THE QUIETEST THING THE TOOL DOES, DELIBERATELY. An interface report
+# must put nothing on the wire: it reads what the kernel already keeps in
+# `/sys/class/net` — names, link state, MAC, counters — which costs no frame
+# and touches no segment. The optional `dumpcap -D` probe opens each device
+# through libpcap to confirm the capture program can see it; that still
+# transmits nothing, but it is a step louder than a sysfs read, so it is the
+# one part a caller can switch off (`probe=False`) when even opening a device
+# is more than they want. Nothing here captures, and nothing needs root.
+# --------------------------------------------------------------------------
+
+#: `/sys/class/net/<iface>/type` is an ARPHRD_* constant. Only the handful
+#: worth naming in a report are mapped; anything else is shown by number so
+#: an unusual link type is reported rather than silently called "other".
+_ARPHRD = {
+    1: "ethernet", 772: "loopback", 512: "ppp",
+    801: "wireless", 802: "wireless", 803: "wireless",
+    768: "tunnel", 769: "tunnel", 776: "tunnel", 823: "tunnel",
+    65534: "tunnel",
+}
+
+#: IFF_* bits read from `/sys/class/net/<iface>/flags` (a hex string).
+_IFF_UP = 0x1
+_IFF_LOOPBACK = 0x8
+_IFF_PROMISC = 0x100
+
+_SYS_NET = "/sys/class/net"
+
+
+@dataclasses.dataclass
+class Interface:
+    """One interface as the kernel describes it, read passively from sysfs.
+
+    Every field comes from a file under `/sys/class/net/<name>/`; none of it
+    requires opening the device or sending a frame. `offered` is the one
+    exception — it is set from the capture program's `-D` listing when the
+    probe ran, and left False otherwise.
+    """
+
+    name: str
+    kind: str                      # ethernet|loopback|wireless|tunnel|bridge|ppp|other
+    operstate: str                 # the kernel's word: up|down|unknown|dormant|...
+    is_up: bool                    # IFF_UP — administratively up
+    carrier: Optional[bool]        # link beat present; None when down/unknowable
+    mac: str
+    mtu: Optional[int]
+    is_wireless: bool
+    is_monitor: bool               # 802.11 in radiotap/prism (monitor) mode
+    is_loopback: bool
+    is_physical: bool              # backed by real hardware (has a /sys device link)
+    promisc: bool                  # already in promiscuous mode (someone is capturing)
+    rx_bytes: Optional[int]
+    tx_bytes: Optional[int]
+    rx_packets: Optional[int]
+    tx_packets: Optional[int]
+    arphrd: Optional[int]
+    offered: bool = False          # listed by dumpcap/tcpdump -D (probe only)
+
+    @property
+    def state(self) -> str:
+        """A single word for the table: the kernel's operstate, but 'up' when
+        it reports the uninformative 'unknown' on an up interface (loopback
+        and many virtual devices never track a carrier, so sit at unknown)."""
+        if self.operstate and self.operstate not in ("unknown", ""):
+            return self.operstate
+        return "up" if self.is_up else "down"
+
+
+def _sys_read(name: str, attr: str) -> Optional[str]:
+    """One sysfs attribute as text, or None. Reading some attributes (e.g.
+    `carrier` on a down interface) raises EINVAL; that is an answer, not an
+    error, so it comes back as None rather than propagating."""
+    try:
+        with open(os.path.join(_SYS_NET, name, attr), "r") as handle:
+            return handle.read().strip()
+    except OSError:
+        return None
+
+
+def _sys_int(name: str, attr: str) -> Optional[int]:
+    raw = _sys_read(name, attr)
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _describe_one(name: str, offered: set) -> Interface:
+    arphrd = _sys_int(name, "type")
+    flags_raw = _sys_read(name, "flags")
+    try:
+        flags = int(flags_raw, 16) if flags_raw else 0
+    except ValueError:
+        flags = 0
+
+    carrier_raw = _sys_read(name, "carrier")
+    carrier: Optional[bool] = None
+    if carrier_raw == "1":
+        carrier = True
+    elif carrier_raw == "0":
+        carrier = False
+
+    is_monitor = arphrd in (802, 803)
+    is_wireless = (
+        arphrd in (801, 802, 803)
+        or os.path.exists(os.path.join(_SYS_NET, name, "phy80211"))
+        or os.path.isdir(os.path.join(_SYS_NET, name, "wireless"))
+    )
+    is_loopback = bool(flags & _IFF_LOOPBACK) or arphrd == 772 or name == "lo"
+    # A real NIC (ethernet or Wi-Fi) has a `device` symlink to its PCI/USB
+    # device; veth pairs, bridges, VM taps, tunnels and loopback do not. That
+    # one link is what separates "capture here to see the wire" from the
+    # virtual plumbing that only matters if you already know you want it.
+    is_physical = os.path.exists(os.path.join(_SYS_NET, name, "device"))
+
+    if is_loopback:
+        kind = "loopback"
+    elif os.path.isdir(os.path.join(_SYS_NET, name, "bridge")):
+        kind = "bridge"
+    elif is_wireless:
+        kind = "wireless"
+    else:
+        kind = _ARPHRD.get(arphrd, "other" if arphrd is None else f"arphrd-{arphrd}")
+
+    return Interface(
+        name=name,
+        kind=kind,
+        operstate=_sys_read(name, "operstate") or "",
+        is_up=bool(flags & _IFF_UP),
+        carrier=carrier,
+        mac=_sys_read(name, "address") or "",
+        mtu=_sys_int(name, "mtu"),
+        is_wireless=is_wireless,
+        is_monitor=is_monitor,
+        is_loopback=is_loopback,
+        is_physical=is_physical,
+        promisc=bool(flags & _IFF_PROMISC),
+        rx_bytes=_sys_int(name, "statistics/rx_bytes"),
+        tx_bytes=_sys_int(name, "statistics/tx_bytes"),
+        rx_packets=_sys_int(name, "statistics/rx_packets"),
+        tx_packets=_sys_int(name, "statistics/tx_packets"),
+        arphrd=arphrd,
+        offered=name in offered,
+    )
+
+
+def inventory_interfaces(probe: bool = True) -> Tuple[List[Interface], List[str]]:
+    """Read every interface the kernel knows about, passively.
+
+    Returns `(interfaces, capture_tool_only)`. The first is built entirely
+    from `/sys/class/net`; the second lists names the capture program's `-D`
+    probe offered that are NOT sysfs devices — the pseudo-interfaces like
+    `any`, `nflog` or `bluetooth0`, and on a non-Linux host (no sysfs) every
+    device, since there the probe is the only source of names.
+
+    With `probe=False` nothing is executed at all: no subprocess, no device
+    open. That is the maximally quiet mode — pure sysfs.
+    """
+    try:
+        names = sorted(os.listdir(_SYS_NET))
+    except OSError:
+        names = []
+
+    probe_names: List[str] = []
+    if probe:
+        probe_names = _interfaces_via_tool()
+    offered = set(probe_names)
+
+    interfaces = [_describe_one(name, offered) for name in names]
+    known = set(names)
+    extras = [n for n in probe_names if n not in known]
+    return interfaces, extras
+
+
+def capture_readiness() -> Tuple[List[str], str]:
+    """`(tools, note)` — which capture programs are present, and a one-line
+    word on whether this user can use them without root.
+
+    The note mirrors `_permission_note`'s logic but is returned rather than
+    printed, so the interface report can place it where it belongs."""
+    tools = available_tools()
+    note = ""
+    if os.name != "posix" or not shutil.which("dumpcap"):
+        return tools, note
+    try:
+        import grp
+
+        members = set(grp.getgrnam("wireshark").gr_mem)
+    except (KeyError, ImportError):
+        return tools, note
+    user = os.environ.get("USER") or ""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        note = "running as root — capture works, though the tool never requires it"
+    elif user and user in members:
+        note = f"{user} is in the 'wireshark' group — capture works without root"
+    elif user:
+        note = (f"{user} is not in the 'wireshark' group; if capture is refused, "
+                f"add it (usermod -aG wireshark {user}) then log out and back in")
+    return tools, note
+
+
+def _human_bytes(n: Optional[int]) -> str:
+    if n is None:
+        return "—"
+    value = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if value < 1024 or unit == "PB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} PB"
+
+
+def render_interfaces(
+    interfaces: Sequence["Interface"],
+    extras: Sequence[str],
+    probed: bool = True,
+    host: Optional[str] = None,
+) -> str:
+    """The human report: a table of what is here, then what to run next.
+
+    Pure formatting over the passively-gathered facts — it opens nothing and
+    sends nothing. The recommendation at the end names loopback as the safe
+    default and repeats, per interface, the authorisation point the tool
+    makes everywhere: a physical segment carries other people's traffic.
+    """
+    tools, note = capture_readiness()
+    host = host or (os.uname().nodename if hasattr(os, "uname") else "")
+
+    lines: List[str] = []
+    title = "tid-semantiQ — interfaces"
+    if host:
+        title += f"  (host: {host})"
+    lines.append(title)
+    source = "read passively from /sys/class/net"
+    source += (", with a dumpcap/tcpdump -D probe (opens devices, sends nothing)"
+               if probed else "; no -D probe (sysfs only — the quietest mode)")
+    lines.append(source)
+    lines.append("")
+
+    if tools:
+        shown = ", ".join(tools)
+        lines.append(f"capture tool:  {shown} "
+                     f"({'dumpcap preferred' if 'dumpcap' in tools else 'tcpdump'})")
+    else:
+        lines.append("capture tool:  none found — "
+                     + _no_tool_message().split(". ", 1)[0].lower())
+    if note:
+        lines.append(f"privilege:     {note}")
+    lines.append("")
+
+    if interfaces:
+        rows = [("NAME", "STATE", "TYPE", "LINK", "MAC", "MTU",
+                 "RX", "TX", "CAP")]
+        for itf in interfaces:
+            if not probed:
+                cap = "?"
+            else:
+                cap = "yes" if itf.offered else "no"
+            link = "—" if itf.carrier is None else ("yes" if itf.carrier else "no")
+            kind = itf.kind + ("*" if itf.is_monitor else "")
+            rows.append((
+                itf.name,
+                itf.state + (" promisc" if itf.promisc else ""),
+                kind,
+                link,
+                itf.mac or "—",
+                str(itf.mtu) if itf.mtu is not None else "—",
+                _human_bytes(itf.rx_bytes),
+                _human_bytes(itf.tx_bytes),
+                cap,
+            ))
+        widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+        for r in rows:
+            lines.append("  ".join(cell.ljust(widths[i])
+                                   for i, cell in enumerate(r)).rstrip())
+        if any(i.is_monitor for i in interfaces):
+            lines.append("")
+            lines.append("  * monitor mode (802.11 radiotap) — captures raw "
+                         "third-party Wi-Fi; different law applies, and the tool "
+                         "reads such captures from a file, not live.")
+    else:
+        lines.append("no interfaces found under /sys/class/net "
+                     "(not Linux, or none present).")
+
+    if extras:
+        lines.append("")
+        lines.append("offered by the capture tool but not a /sys device "
+                     "(pseudo-interfaces): " + ", ".join(extras))
+
+    # ---- what to run next -------------------------------------------------
+    lines.append("")
+    lines.append("next:")
+    if not tools:
+        lines.append("  install a capture program first — " + _no_tool_message())
+        return "\n".join(lines)
+
+    loopbacks = [i for i in interfaces if i.is_loopback]
+    up_others = [
+        i for i in interfaces
+        if not i.is_loopback and i.is_up and not i.is_monitor
+        and i.carrier is not False
+    ]
+    # Physical NICs are what an operator almost always means; the veth/bridge/
+    # tap plumbing is up too but is noise unless specifically wanted. Rank the
+    # real NICs by traffic so the busiest (the live link) comes first, cap the
+    # spelled-out commands, and collapse the rest to a count.
+    physical = sorted(
+        (i for i in up_others if i.is_physical),
+        key=lambda i: (i.rx_bytes or 0) + (i.tx_bytes or 0), reverse=True)
+    virtual = [i for i in up_others if not i.is_physical]
+
+    if loopbacks:
+        lo = loopbacks[0].name
+        lines.append(f"  {lo}  — this host talking to itself only, the safe default:")
+        lines.append(f"        python3 semantiq.py live {lo} --duration 30")
+
+    for itf in physical[:3]:
+        kind = "Wi-Fi" if itf.is_wireless else "physical"
+        lines.append(f"  {itf.name}  — {kind} NIC carrying traffic; on a shared "
+                     f"segment this reaches other people's communications, so "
+                     f"capture only where you are authorised:")
+        advice = capture_advice(itf)
+        if advice:
+            lines.append(f"        ({'; '.join(advice)})")
+        lines.append(f"        python3 semantiq.py live {itf.name} --duration 30")
+
+    leftover = len(physical[3:]) + len(virtual)
+    if leftover:
+        lines.append(f"  ({leftover} more interface{'s' if leftover != 1 else ''} "
+                     f"up — bridges, veth pairs and VM taps; name any one "
+                     f"explicitly to capture it, e.g. "
+                     f"python3 semantiq.py live {virtual[0].name if virtual else physical[3].name} "
+                     f"--duration 30)")
+    if not loopbacks and not up_others:
+        lines.append("  no interface is both up and non-loopback; bring one up, "
+                     "or capture on loopback once there is local traffic.")
+    return "\n".join(lines)
+
+
+def choose_capture_interface(
+        interfaces: Sequence["Interface"]) -> Optional["Interface"]:
+    """The interface `live auto` proposes: the busiest physical NIC that is up
+    and has a carrier, else any up non-loopback interface, else loopback.
+
+    A ranking, not a decision — the caller still has the operator confirm it,
+    because which interface is lawful to capture on is not the tool's call."""
+    up = [i for i in interfaces
+          if i.is_up and not i.is_monitor and i.carrier is not False]
+    physical = sorted(
+        (i for i in up if i.is_physical and not i.is_loopback),
+        key=lambda i: (i.rx_bytes or 0) + (i.tx_bytes or 0), reverse=True)
+    if physical:
+        return physical[0]
+    others = [i for i in up if not i.is_loopback]
+    if others:
+        return others[0]
+    loop = [i for i in interfaces if i.is_loopback]
+    return loop[0] if loop else None
+
+
+def capture_advice(itf: "Interface") -> List[str]:
+    """Readiness notes for capturing on one interface — link speed and the
+    snaplen/tier it implies, and the monitor-mode caveat for Wi-Fi. Read from
+    sysfs, so it costs nothing and opens nothing."""
+    notes: List[str] = []
+    speed = _sys_int(itf.name, "speed")        # Mb/s; -1 or absent when down
+    if speed and speed > 0:
+        notes.append(f"link {speed:,} Mb/s")
+        if speed >= 10_000:
+            notes.append("10G+ — prefer the eBPF 'monitor' tier, or a short "
+                         "--snaplen, so per-packet capture keeps up")
+    if itf.is_wireless:
+        notes.append("Wi-Fi: live capture sees only this host's own traffic; "
+                     "monitor-mode 802.11 is read from a file, not live")
+    if itf.promisc:
+        notes.append("already in promiscuous mode — something is capturing here")
+    return notes
+
+
+def diff_interfaces(
+        old: Sequence["Interface"],
+        new: Sequence["Interface"]) -> List[str]:
+    """Human change events between two interface snapshots — the engine of
+    `interfaces --watch`.
+
+    The security-relevant transitions are called out by name: an interface
+    entering promiscuous or monitor mode is what "someone started sniffing
+    here" looks like from sysfs, with no packet needed to see it."""
+    old_map = {i.name: i for i in old}
+    new_map = {i.name: i for i in new}
+    events: List[str] = []
+
+    for name in sorted(new_map.keys() - old_map.keys()):
+        i = new_map[name]
+        extra = ", MONITOR MODE" if i.is_monitor else ""
+        events.append(f"+ {name} appeared ({i.kind}{extra})")
+    for name in sorted(old_map.keys() - new_map.keys()):
+        events.append(f"- {name} removed")
+    for name in sorted(old_map.keys() & new_map.keys()):
+        o, n = old_map[name], new_map[name]
+        if o.promisc != n.promisc:
+            events.append(f"~ {name} promiscuous mode "
+                          + ("ON — something started capturing here"
+                             if n.promisc else "off"))
+        if o.is_monitor != n.is_monitor:
+            events.append(f"~ {name} "
+                          + ("ENTERED monitor mode" if n.is_monitor
+                             else "left monitor mode"))
+        if o.carrier != n.carrier:
+            where = ("up" if n.carrier else
+                     "down" if n.carrier is False else "unknown")
+            events.append(f"~ {name} carrier {where}")
+        if o.is_up != n.is_up:
+            events.append(f"~ {name} {'up' if n.is_up else 'down'}")
+    return events
 
 
 class LiveSource(PcapSource):

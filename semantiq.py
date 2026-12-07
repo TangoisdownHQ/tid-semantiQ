@@ -37,6 +37,8 @@ communications and are governed by different law; neither has a plugin here.
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import os
 import sys
 import time
 from pathlib import Path
@@ -263,6 +265,14 @@ def cmd_live(args: argparse.Namespace) -> int:
     """
     from capture.live import CaptureUnavailable, LiveSource, preflight
 
+    # `live auto` — resolve the interface before anything else, since the
+    # operator still has to say yes to the named choice.
+    if args.iface == "auto":
+        resolved = _resolve_auto_interface(args)
+        if resolved is None:
+            return 2
+        args.iface = resolved
+
     try:
         preflight(args.iface)
     except CaptureUnavailable as error:
@@ -274,14 +284,32 @@ def cmd_live(args: argparse.Namespace) -> int:
 
     redactor = passthrough if args.unsafe_show_secrets else redact_secrets
 
+    # Who are we? Built before capture so the vantage can be announced and the
+    # self-session filter can be derived — and attached to the report later.
+    from capture.host import host_identity, ssh_session_bpf
+
+    identity = host_identity(args.iface)
+
+    # Don't capture the operator's own control channel unless they want to.
+    bpf = args.filter
+    if getattr(args, "exclude_self_session", False):
+        self_filter = ssh_session_bpf()
+        if self_filter:
+            bpf = f"({bpf}) and {self_filter}" if bpf else self_filter
+            print("  excluding your own SSH session from the capture",
+                  file=sys.stderr)
+        else:
+            print("  --exclude-self-session: not in an SSH session "
+                  "($SSH_CONNECTION unset); nothing excluded", file=sys.stderr)
+
     bound = []
     if args.duration:
         bound.append(f"{args.duration:g}s")
     if args.frames:
         bound.append(f"{args.frames:,} frames")
     print(
-        f"capturing on {args.iface}"
-        + (f" with filter {args.filter!r}" if args.filter else "")
+        f"capturing on {args.iface} (vantage: {identity.summary()})"
+        + (f" with filter {bpf!r}" if bpf else "")
         + (f", stopping after {' or '.join(bound)}" if bound
            else ", until interrupted (Ctrl-C)"),
         file=sys.stderr,
@@ -294,7 +322,7 @@ def cmd_live(args: argparse.Namespace) -> int:
         iface=args.iface,
         burst_gap_s=args.burst_gap,
         retain_payloads=args.retain_payloads,
-        bpf=args.filter,
+        bpf=bpf,
         snaplen=args.snaplen,
         duration=args.duration,
         max_frames=args.frames,
@@ -327,10 +355,56 @@ def cmd_live(args: argparse.Namespace) -> int:
         )
         return 1
 
+    stats = dict(source.stats)
+    stats["host_identity"] = identity
     return _analyse_and_report(
-        args, series, dict(source.stats), redactor,
+        args, series, stats, redactor,
         source_name=f"live:{args.iface}",
     )
+
+
+def _resolve_auto_interface(args: argparse.Namespace) -> "str | None":
+    """`live auto`: pick the obvious capture target and have the operator
+    confirm the named choice — the tool proposes, it never silently guesses.
+
+    Preserves the "the operator names the interface" rule: `auto` turns into a
+    specific interface the operator still says yes to, rather than a capture
+    that started on a guess.
+    """
+    from capture.live import choose_capture_interface, inventory_interfaces
+
+    interfaces, _extras = inventory_interfaces(probe=True)
+    chosen = choose_capture_interface(interfaces)
+    if chosen is None:
+        print("live auto: no capturable interface found (none up, or no "
+              "capture tool). Name one explicitly, or run "
+              "'semantiq.py interfaces'.", file=sys.stderr)
+        return None
+
+    why = ("loopback — this host only" if chosen.is_loopback else
+           ("busiest physical NIC with a carrier" if chosen.is_physical
+            else "the one interface that is up"))
+    traffic = ""
+    if not chosen.is_loopback:
+        traffic = (" — on a shared segment this reaches other people's "
+                   "communications; capture only where authorised")
+    print(f"live auto: chose {chosen.name} ({why}){traffic}.", file=sys.stderr)
+
+    if getattr(args, "yes", False):
+        return chosen.name
+    if not sys.stdin.isatty():
+        print(f"  not a terminal; re-run with 'live {chosen.name}' or "
+              f"'live auto --yes' to confirm.", file=sys.stderr)
+        return None
+    try:
+        answer = input(f"  capture on {chosen.name}? [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print(file=sys.stderr)
+        return None
+    if answer in ("y", "yes"):
+        return chosen.name
+    print("  cancelled.", file=sys.stderr)
+    return None
 
 
 def cmd_monitor(args: argparse.Namespace) -> int:
@@ -373,6 +447,132 @@ def cmd_monitor(args: argparse.Namespace) -> int:
         return 1
     return _analyse_and_report(
         args, series, dict(source.stats), redactor, source_name="ebpf-monitor")
+
+
+def cmd_interfaces(args: argparse.Namespace) -> int:
+    """Report this host's interfaces — the starter step on a fresh clone.
+
+    Reads them passively from `/sys/class/net` (no frame leaves the host) and,
+    unless `--no-probe` is given, confirms which ones the capture program can
+    see with a `dumpcap -D` probe that opens the devices but still transmits
+    nothing. It is a read, not a capture: it names what is here, says whether
+    capture is possible without root, and prints the exact `live` command to
+    run next. Deciding which interface is lawful to capture on stays with the
+    operator — the report only lays out the choices.
+    """
+    from capture.live import (
+        capture_readiness,
+        inventory_interfaces,
+        render_interfaces,
+    )
+
+    if getattr(args, "watch", None):
+        return _watch_interfaces(args)
+
+    interfaces, extras = inventory_interfaces(probe=not args.no_probe)
+
+    if args.json:
+        import json
+
+        tools, note = capture_readiness()
+        payload = {
+            "host": os.uname().nodename if hasattr(os, "uname") else "",
+            "tools": tools,
+            "privilege_note": note,
+            "probed": not args.no_probe,
+            "interfaces": [dataclasses.asdict(i) for i in interfaces],
+            "capture_tool_only": list(extras),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(render_interfaces(interfaces, extras, probed=not args.no_probe))
+    return 0
+
+
+def _watch_interfaces(args: argparse.Namespace) -> int:
+    """`interfaces --watch N`: re-read sysfs every N seconds and print only the
+    changes — an interface going promiscuous or into monitor mode, a new tap
+    or NIC, a carrier flap. Passive sniffer- and topology-change detection:
+    no packet is sent, the kernel's own state is simply re-read and diffed.
+    """
+    import datetime
+    import time
+
+    from capture.live import (
+        diff_interfaces,
+        inventory_interfaces,
+        render_interfaces,
+    )
+
+    probe = not args.no_probe
+    previous, extras = inventory_interfaces(probe=probe)
+    print(render_interfaces(previous, extras, probed=probe))
+    print(f"\nwatching every {args.watch:g}s for changes (Ctrl-C to stop)…",
+          file=sys.stderr)
+
+    deadline = (time.time() + args.for_seconds) if args.for_seconds else None
+    try:
+        while True:
+            time.sleep(args.watch)
+            current, _extras = inventory_interfaces(probe=probe)
+            events = diff_interfaces(previous, current)
+            if events:
+                stamp = datetime.datetime.now().strftime("%H:%M:%S")
+                for event in events:
+                    print(f"[{stamp}] {event}")
+            previous = current
+            if deadline and time.time() >= deadline:
+                print("watch window elapsed.", file=sys.stderr)
+                break
+    except KeyboardInterrupt:
+        print("\nstopped.", file=sys.stderr)
+    return 0
+
+
+def cmd_host(args: argparse.Namespace) -> int:
+    """The passive host dossier — what this host is, knows, and exposes.
+
+    The sibling of `interfaces`: where that answers "what can I capture on",
+    this answers "what does this host already know" — its own addresses, the
+    neighbours it has resolved, its gateway and resolvers, and the ports it
+    is listening on. Every fact is read from /proc and /sys; nothing is put
+    on the wire and nothing is scanned.
+    """
+    from capture.host import (
+        arp_table,
+        default_gateways,
+        host_identity,
+        listening_services,
+        render_host,
+        resolvers,
+    )
+
+    identity = host_identity()
+    neighbors = arp_table()
+    gateways = default_gateways()
+    resolver_ips = resolvers()
+    services = listening_services()
+
+    if args.json:
+        import json
+
+        payload = {
+            "hostname": identity.hostname,
+            "kernel": identity.kernel,
+            "ipv4": sorted(identity.ipv4),
+            "ipv6": sorted(identity.ipv6),
+            "mac_count": len(identity.macs),
+            "gateways": [{"iface": i, "ip": g} for i, g in gateways],
+            "resolvers": resolver_ips,
+            "neighbors": [dataclasses.asdict(n) for n in neighbors],
+            "listening": [dataclasses.asdict(s) for s in services],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(render_host(identity, neighbors, gateways, resolver_ips, services))
+    return 0
 
 
 def _analyse_and_report(args, series, stats, redactor, source_name: str) -> int:
@@ -1370,7 +1570,21 @@ def main(argv=None) -> int:
             "administer, or your own traffic to an authorized target."
         ),
     )
-    live.add_argument("iface", help="interface to capture on, e.g. lo")
+    live.add_argument(
+        "iface",
+        help="interface to capture on, e.g. lo — or 'auto' to have the tool "
+             "propose the busiest physical NIC for you to confirm",
+    )
+    live.add_argument(
+        "-y", "--yes", action="store_true",
+        help="with 'auto', accept the proposed interface without a prompt "
+             "(required when not attached to a terminal)",
+    )
+    live.add_argument(
+        "--exclude-self-session", action="store_true",
+        help="exclude the operator's own SSH session (from $SSH_CONNECTION) "
+             "from the capture, so the report does not record your keystrokes",
+    )
     live.add_argument(
         "--duration", type=float, default=None, metavar="SECONDS",
         help="stop after this many seconds of wall-clock time",
@@ -1394,6 +1608,65 @@ def main(argv=None) -> int:
     )
     _add_shared_flags(live)
     live.set_defaults(func=cmd_live)
+
+    ifaces = sub.add_parser(
+        "interfaces",
+        aliases=["ifaces"],
+        help="read and report this host's interfaces (the starter step)",
+        description=(
+            "List this host's network interfaces and say what can be captured "
+            "on each — the first thing to run on a freshly cloned host. Reads "
+            "them passively from /sys/class/net, so nothing is put on the wire; "
+            "by default it also runs a dumpcap/tcpdump -D probe, which opens "
+            "the devices to confirm the capture program sees them but still "
+            "sends nothing (--no-probe skips even that, the quietest mode). It "
+            "reports state, link, MAC, MTU and the kernel's byte counters, "
+            "flags monitor-mode and promiscuous interfaces, says whether "
+            "capture works without root, and prints the exact 'live' command "
+            "to run next. It never captures and never needs root."
+        ),
+    )
+    ifaces.add_argument(
+        "--no-probe", action="store_true",
+        help="do not run dumpcap/tcpdump -D; read /sys/class/net only "
+             "(the quietest option — opens no device)",
+    )
+    ifaces.add_argument(
+        "--json", action="store_true",
+        help="emit the inventory as JSON instead of the report",
+    )
+    ifaces.add_argument(
+        "--watch", type=float, default=None, metavar="SECONDS",
+        help="after the report, re-read every SECONDS and print only changes "
+             "(promiscuous/monitor-mode toggles, new or removed interfaces, "
+             "carrier flaps) — passive sniffer/topology-change detection",
+    )
+    ifaces.add_argument(
+        "--for", dest="for_seconds", type=float, default=None, metavar="SECONDS",
+        help="with --watch, stop watching after this many seconds "
+             "(default: until Ctrl-C)",
+    )
+    ifaces.set_defaults(func=cmd_interfaces)
+
+    host = sub.add_parser(
+        "host",
+        help="passive dossier of this host (identity, neighbours, services)",
+        description=(
+            "Report what this host is and already knows, read passively from "
+            "/proc and /sys — its own addresses and MACs, the neighbours it "
+            "has resolved (ARP/ND cache), its default gateway and DNS "
+            "resolvers, and the TCP/UDP ports it is listening on. Nothing is "
+            "put on the wire and nothing is scanned: this is the host's own "
+            "view of itself, the context a capture is taken in. Run it before "
+            "capturing to know your vantage, or on its own as a standalone "
+            "read of the box."
+        ),
+    )
+    host.add_argument(
+        "--json", action="store_true",
+        help="emit the dossier as JSON instead of the report",
+    )
+    host.set_defaults(func=cmd_host)
 
     monitor = sub.add_parser(
         "monitor",

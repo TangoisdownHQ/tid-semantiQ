@@ -259,8 +259,13 @@ def narrate(
     # reader has first, and on a multi-host capture it had no section.
     host_macs = (stats or {}).get("host_macs") or {}
     os_fp = (stats or {}).get("os_fingerprints") or {}
-    lines += _host_detail(series, names, by_key, top_n, enricher, host_macs, os_fp)
-    lines += _endpoint_detail(series, names, by_key, top_n, enricher, os_fp)
+    # Roles this host knows its peers by (gateway, DNS, neighbour, itself),
+    # present only for a live capture — a file read carries no host context.
+    roles = (stats or {}).get("host_roles") or {}
+    lines += _host_detail(series, names, by_key, top_n, enricher, host_macs,
+                          os_fp, roles)
+    lines += _endpoint_detail(series, names, by_key, top_n, enricher, os_fp,
+                              roles)
     lines += _zone_detail(series, by_key, top_n)
     # Per-exchange detail last among the measurement sections: it is the
     # longest output and the most specific, so it follows the aggregates
@@ -492,7 +497,7 @@ def _os_line(os_fp, address) -> Optional[str]:
 
 
 def _host_detail(series, names, by_key, top_n, enricher=None,
-                 host_macs=None, os_fp=None) -> List[str]:
+                 host_macs=None, os_fp=None, roles=None) -> List[str]:
     """One block per originating host: everything IT did.
 
     THE GAP THIS FILLS. Every other dossier is organised by the address that
@@ -595,6 +600,10 @@ def _host_detail(series, names, by_key, top_n, enricher=None,
         out.append("")
         label = names.get(who, "")
         out.append(f"  {who}" + (f"  {label}" if label else ""))
+
+        role = (roles or {}).get(who.lower())
+        if role:
+            out.append(f"    {'role':<12} {role}")
 
         scope = _scope(who)
         if scope:
@@ -764,7 +773,7 @@ def _host_detail(series, names, by_key, top_n, enricher=None,
 
 
 def _endpoint_detail(series, names, by_key, top_n, enricher=None,
-                     os_fp=None) -> List[str]:
+                     os_fp=None, roles=None) -> List[str]:
     """One block per endpoint: address, names, transport, volume, measurements.
 
     WHY SEPARATE BLOCKS. Everything else in this report is organised by
@@ -895,6 +904,9 @@ def _endpoint_detail(series, names, by_key, top_n, enricher=None,
     for address, entry in ranked[:top_n]:
         out.append("")
         out.append(f"  {address}")
+        role = (roles or {}).get(address.lower())
+        if role:
+            out.append(f"    {'role':<12} {role}")
 
         if entry["names"]:
             first = True

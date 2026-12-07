@@ -32,7 +32,7 @@ dependency.
 
 ## Status
 
-**v0.1, working end-to-end.** 751 tests pass.
+**v0.1, working end-to-end.** 755 tests pass.
 
 - **Observation report** — the default output, and the point of the tool. A
   plain-language account of the capture, a timeline, conversations resolved to
@@ -201,8 +201,13 @@ dependency.
   watching other people. **`--exclude-self-session`** drops your own SSH
   session (from `$SSH_CONNECTION`) so the report does not record your
   keystrokes, and the report is **stamped with its provenance** — vantage,
-  kernel, capture time. Bound with `--duration` / `--frames`, or Ctrl-C, which
-  stops the capture and reports what was seen rather than discarding it.
+  kernel, capture time. It also **names endpoints by the role this host
+  already knows them by**: the per-host and per-endpoint dossiers label an
+  address *your gateway*, *your DNS resolver*, a *known neighbour* (from the
+  ARP/ND cache) or *this host* — a passive join over the dossier, so a reader
+  sees what a peer **is** to this machine instead of a bare IP. Bound with
+  `--duration` / `--frames`, or Ctrl-C, which stops the capture and reports
+  what was seen rather than discarding it.
 - **Wi-Fi / 802.11 captures** — a monitor-mode capture arrives as
   radiotap-wrapped 802.11 frames, not Ethernet; both are now decoded, so the
   IP traffic inside a data frame flows through the whole stack like any other
@@ -480,7 +485,7 @@ python3 semantiq.py read capture.pcap --trace 5
 python3 semantiq.py read capture.pcap --investigate 3
 
 # tests, and synthetic captures to try it on
-for t in tests/test_*.py; do PYTHONPATH=. python3 "$t"; done   # 751 tests
+for t in tests/test_*.py; do PYTHONPATH=. python3 "$t"; done   # 755 tests
 
 # measure detection-per-jitter + false positives against the real scorer
 python3 tools/calibrate.py

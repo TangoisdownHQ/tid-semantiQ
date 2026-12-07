@@ -286,9 +286,19 @@ def cmd_live(args: argparse.Namespace) -> int:
 
     # Who are we? Built before capture so the vantage can be announced and the
     # self-session filter can be derived — and attached to the report later.
-    from capture.host import host_identity, ssh_session_bpf
+    from capture.host import (
+        arp_table,
+        default_gateways,
+        host_identity,
+        host_roles,
+        resolvers,
+        ssh_session_bpf,
+    )
 
     identity = host_identity(args.iface)
+    # The roles this host already knows — gateway, resolvers, neighbours — so
+    # the report can name endpoints by what they are to us, not just by IP.
+    roles = host_roles(identity, arp_table(), default_gateways(), resolvers())
 
     # Don't capture the operator's own control channel unless they want to.
     bpf = args.filter
@@ -357,6 +367,7 @@ def cmd_live(args: argparse.Namespace) -> int:
 
     stats = dict(source.stats)
     stats["host_identity"] = identity
+    stats["host_roles"] = roles
     return _analyse_and_report(
         args, series, stats, redactor,
         source_name=f"live:{args.iface}",

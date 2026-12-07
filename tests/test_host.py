@@ -30,12 +30,13 @@ from capture.host import (
     arp_table,
     default_gateways,
     host_identity,
+    host_roles,
     listening_services,
     render_host,
     resolvers,
     ssh_session_bpf,
 )
-from out.narrate import _overview, _verdict
+from out.narrate import _endpoint_detail, _host_detail, _overview, _verdict
 
 # Reuse the verdict test's series builder — same shape the real path feeds.
 from tests.test_verdict import _net
@@ -210,6 +211,48 @@ def test_host_module_sends_nothing():
     text = inspect.getsource(host)
     for forbidden in ("sendto", "sendall", ".connect(", ".send(", "SOCK_RAW"):
         assert forbidden not in text, forbidden
+
+
+# --------------------------------------------------------------------------
+# endpoint role-labelling — naming peers by what they are to this host
+# --------------------------------------------------------------------------
+
+
+def test_host_roles_prioritises_self_then_gateway_resolver_then_neighbour():
+    ident = _identity({"10.0.0.5"})
+    roles = host_roles(
+        ident,
+        neighbors=[Neighbor("10.0.0.9", "aa:bb:cc:dd:ee:09", "eth0", False),
+                   Neighbor("10.0.0.7", "00:00:00:00:00:00", "eth0", True)],
+        gateways=[("eth0", "10.0.0.1")],
+        resolver_ips=["10.0.0.1", "10.0.0.2"],
+    )
+    assert roles["10.0.0.5"] == "this host"
+    assert roles["10.0.0.1"] == "your gateway and DNS resolver"   # both
+    assert roles["10.0.0.2"] == "your DNS resolver"
+    assert "neighbour" in roles["10.0.0.9"]
+    assert "10.0.0.7" not in roles                                 # incomplete ARP
+
+
+def test_endpoint_dossier_labels_a_known_role():
+    series = [_net("10.0.0.5", "10.0.0.1")]
+    text = "\n".join(_endpoint_detail(
+        series, {}, {}, 12, None, None, {"10.0.0.1": "your gateway"}))
+    assert "role" in text and "your gateway" in text
+
+
+def test_host_dossier_labels_this_host():
+    series = [_net("10.0.0.5", "203.0.113.9")]
+    text = "\n".join(_host_detail(
+        series, {}, {}, 12, None, None, None, {"10.0.0.5": "this host"}))
+    assert "role" in text and "this host" in text
+
+
+def test_role_labels_are_absent_without_host_context():
+    """A file read passes no roles, so no role line appears."""
+    series = [_net("10.0.0.5", "203.0.113.9")]
+    text = "\n".join(_endpoint_detail(series, {}, {}, 12))
+    assert "    role " not in text
 
 
 def _run_all():

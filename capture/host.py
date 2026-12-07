@@ -36,7 +36,7 @@ except ImportError:                    # pragma: no cover - non-POSIX
 __all__ = [
     "HostIdentity", "Neighbor", "Service",
     "host_identity", "arp_table", "default_gateways", "resolvers",
-    "listening_services", "ssh_session_bpf", "render_host",
+    "listening_services", "ssh_session_bpf", "render_host", "host_roles",
 ]
 
 _SIOCGIFADDR = 0x8915                   # linux/sockios.h — get interface address
@@ -347,6 +347,44 @@ def listening_services() -> List[Service]:
 # --------------------------------------------------------------------------
 # self-session filter — don't capture your own control channel
 # --------------------------------------------------------------------------
+
+
+def host_roles(
+    identity: HostIdentity,
+    neighbors: Sequence[Neighbor] = (),
+    gateways: Sequence[Tuple[str, str]] = (),
+    resolver_ips: Sequence[str] = (),
+) -> Dict[str, str]:
+    """Map addresses to the role this host already knows them by.
+
+    This is the payoff of the dossier: a live report can name an endpoint by
+    what it IS to this host — the gateway, a configured DNS resolver, a
+    resolved neighbour, or the host itself — instead of showing a bare IP the
+    reader has to place. A pure join over facts already gathered; it sends
+    nothing and opens nothing.
+
+    Precedence is deliberate: the host's own address wins over everything (it
+    is "us" however else it is configured), then gateway/resolver (combined
+    when one address is both), then a known neighbour.
+    """
+    own = {a.lower() for a in (identity.ipv4 | identity.ipv6)}
+    gw = {g.lower() for _iface, g in gateways}
+    res = {r.lower() for r in resolver_ips}
+    nbr = {n.ip.lower(): n for n in neighbors if not n.incomplete}
+
+    roles: Dict[str, str] = {}
+    for addr in own | gw | res | set(nbr):
+        if addr in own:
+            roles[addr] = "this host"
+        elif addr in gw and addr in res:
+            roles[addr] = "your gateway and DNS resolver"
+        elif addr in gw:
+            roles[addr] = "your gateway"
+        elif addr in res:
+            roles[addr] = "your DNS resolver"
+        elif addr in nbr:
+            roles[addr] = f"known neighbour (via {nbr[addr].iface})"
+    return roles
 
 
 def ssh_session_bpf() -> Optional[str]:

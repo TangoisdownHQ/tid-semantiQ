@@ -453,6 +453,12 @@ class ClientHello(NamedTuple):
     #: ALPN protocols offered, e.g. ("h2", "http/1.1"). Offering h2 is
     #: browser-like; its absence is typical of a minimal client.
     alpn: Tuple[str, ...] = ()
+    #: The fuller, legible handshake fingerprint — version, SNI-present,
+    #: cipher/extension counts, first ALPN, then separate cipher and
+    #: extension+sig-alg hashes. JA4-INSPIRED layout, our own (Apache-clean)
+    #: hash and prefix; never a JA4 string. A rarity/identity feature, not a
+    #: verdict, exactly like `fingerprint`.
+    fp4: str = ""
 
 
 def client_hello(payload: bytes) -> Optional[ClientHello]:
@@ -506,6 +512,7 @@ def client_hello(payload: bytes) -> Optional[ClientHello]:
         groups: List[int] = []
         sigalgs: List[int] = []
         alpn: List[str] = []
+        supported_versions: List[int] = []
 
         if pos + 2 <= len(payload):
             ext_total = struct.unpack(">H", payload[pos:pos + 2])[0]
@@ -541,6 +548,16 @@ def client_hello(payload: bytes) -> Optional[ClientHello]:
                         struct.unpack(">H", body[2 + i:4 + i])[0]
                         for i in range(0, min(slen, len(body) - 2), 2)
                     ]
+                elif ext_type == 0x002B and len(body) >= 1:
+                    # supported_versions: a 1-byte list length, then 2-byte
+                    # versions. A TLS 1.3 client puts 1.2 in the legacy version
+                    # field and the real maximum here, so this is the only
+                    # honest source for "what version did the client offer".
+                    svlen = body[0]
+                    supported_versions = [
+                        struct.unpack(">H", body[1 + i:3 + i])[0]
+                        for i in range(0, min(svlen, len(body) - 1), 2)
+                    ]
 
         clean_ciphers = [c for c in ciphers if not _is_grease(c)]
         clean_exts = [e for e in extensions if not _is_grease(e)]
@@ -559,6 +576,29 @@ def client_hello(payload: bytes) -> Optional[ClientHello]:
         )
         digest = hashlib.sha256(material.encode()).hexdigest()[:16]
 
+        # The fuller, legible fingerprint. Same material as `digest`, but laid
+        # out so a reader can see the discriminating parts instead of one
+        # opaque hash: a human-readable segment (TLS version, SNI present or
+        # not, cipher/extension counts, first ALPN) and two separate hashes —
+        # ciphers, and extensions-with-sig-algs. The shape is INSPIRED BY JA4
+        # but is deliberately NOT JA4: the prefix and separators are our own so
+        # it can never be mistaken for, or parsed as, a FoxIO-licensed JA4
+        # string. See the licence note in this function's docstring.
+        clean_versions = [v for v in supported_versions if not _is_grease(v)]
+        max_version = max(clean_versions) if clean_versions else version
+        head = (f"sq{_version_tag(max_version)}"
+                f"{'d' if sni else 'i'}"
+                f"{_alpn_tag(alpn)}"
+                f"-{min(len(clean_ciphers), 99):02d}"
+                f"{min(len(clean_exts), 99):02d}")
+        cipher_hash = hashlib.sha256(
+            "-".join(map(str, clean_ciphers)).encode()).hexdigest()[:12]
+        clean_sigalgs = [s for s in sigalgs if not _is_grease(s)]
+        ext_material = ("-".join(map(str, clean_exts)) + "|"
+                        + "-".join(map(str, clean_sigalgs)))
+        ext_hash = hashlib.sha256(ext_material.encode()).hexdigest()[:12]
+        fp4 = f"{head}-{cipher_hash}-{ext_hash}"
+
         return ClientHello(
             sni=sni,
             version=version,
@@ -567,9 +607,31 @@ def client_hello(payload: bytes) -> Optional[ClientHello]:
             fingerprint=digest,
             uses_grease=uses_grease,
             alpn=tuple(alpn),
+            fp4=fp4,
         )
     except (struct.error, IndexError, UnicodeDecodeError):
         return None
+
+
+#: Short tag for a TLS version, for the legible fingerprint head.
+_VERSION_TAG = {0x0304: "13", 0x0303: "12", 0x0302: "11", 0x0301: "10",
+                0x0300: "s3"}
+
+
+def _version_tag(version: int) -> str:
+    return _VERSION_TAG.get(version, f"{version:04x}")
+
+
+def _alpn_tag(alpn: "Sequence[str]") -> str:
+    """Two characters standing in for the first ALPN protocol — first and last
+    of the first value (h2 -> 'h2', http/1.1 -> 'h1'), or '00' when none."""
+    if not alpn:
+        return "00"
+    first = alpn[0]
+    if not first:
+        return "00"
+    pair = first[0] + first[-1]
+    return "".join(c if c.isalnum() else "0" for c in pair)
 
 
 def _is_grease(value: int) -> bool:

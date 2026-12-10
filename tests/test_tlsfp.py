@@ -41,7 +41,8 @@ def _record(payload: bytes) -> bytes:
 
 
 def _hello(sni: str = "shop.test", grease: bool = False,
-           alpn=(), ciphers=(0xC02F, 0x1301, 0x1302)) -> bytes:
+           alpn=(), ciphers=(0xC02F, 0x1301, 0x1302),
+           supported_versions=()) -> bytes:
     host = sni.encode()
     server_name = b"\x00" + struct.pack(">H", len(host)) + host
     sni_body = struct.pack(">H", len(server_name)) + server_name
@@ -51,6 +52,11 @@ def _hello(sni: str = "shop.test", grease: bool = False,
         names = b"".join(bytes([len(a)]) + a.encode() for a in alpn)
         alpn_body = struct.pack(">H", len(names)) + names
         exts += struct.pack(">HH", 0x0010, len(alpn_body)) + alpn_body
+
+    if supported_versions:
+        sv = bytes([len(supported_versions) * 2]) + b"".join(
+            struct.pack(">H", v) for v in supported_versions)
+        exts += struct.pack(">HH", 0x002B, len(sv)) + sv
 
     if grease:
         exts += struct.pack(">HH", _GREASE, 0)
@@ -103,6 +109,52 @@ def test_alpn_changes_the_fingerprint():
     a = client_hello(_hello(alpn=("h2",)))
     b = client_hello(_hello())
     assert a.fingerprint != b.fingerprint
+
+
+# --------------------------------------------------------------------------
+# fp4 — the fuller, legible handshake fingerprint (our own, not JA4)
+# --------------------------------------------------------------------------
+
+
+def test_fp4_has_our_own_prefix_and_is_not_a_ja4_string():
+    fp4 = client_hello(_hello()).fp4
+    assert fp4.startswith("sq")                    # our marker, not JA4's "t13d"
+    assert not fp4.startswith("t1")                # the JA4 client prefix
+    assert "ja4" not in fp4.lower()
+    assert fp4.count("-") >= 3                      # head-count-cipherhash-exthash
+
+
+def test_fp4_is_deterministic_for_the_same_hello():
+    assert client_hello(_hello()).fp4 == client_hello(_hello()).fp4
+
+
+def test_fp4_is_unchanged_by_grease():
+    # GREASE is stripped before hashing, same as the short fingerprint.
+    assert client_hello(_hello(grease=True)).fp4 == client_hello(_hello()).fp4
+
+
+def test_fp4_changes_with_the_cipher_list():
+    a = client_hello(_hello(ciphers=(0x1301, 0x1302))).fp4
+    b = client_hello(_hello(ciphers=(0x1301, 0x1302, 0xC02F))).fp4
+    assert a != b
+
+
+def test_fp4_changes_with_alpn():
+    assert client_hello(_hello(alpn=("h2",))).fp4 != client_hello(_hello()).fp4
+
+
+def test_fp4_reads_tls13_from_supported_versions_not_the_legacy_field():
+    """A 1.3 client sends legacy version 1.2 and the real max in
+    supported_versions — the fp4 head must reflect 13, not 12."""
+    v13 = client_hello(_hello(supported_versions=(0x0304, 0x0303))).fp4
+    v12 = client_hello(_hello()).fp4                # no SV ext -> legacy 1.2
+    assert v13.startswith("sq13"), v13
+    assert v12.startswith("sq12"), v12
+
+
+def test_fp4_marks_sni_presence():
+    with_sni = client_hello(_hello(sni="shop.test")).fp4
+    assert with_sni[:5] in ("sq12d", "sq13d")      # 'd' = SNI present
 
 
 # --------------------------------------------------------------------------

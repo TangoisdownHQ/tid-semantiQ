@@ -26,7 +26,7 @@ from core.primitives.base import (
     saturating,
 )
 
-__all__ = ["Periodicity", "Jitter", "Burstiness"]
+__all__ = ["Periodicity", "Jitter", "Burstiness", "Cadence"]
 
 
 def _dispersion_score(ratio: float, decay: float) -> float:
@@ -349,4 +349,125 @@ class Burstiness(Primitive):
             },
             sample_size=len(intervals),
             method="goh-barabasi",
+        )
+
+
+class Cadence(Primitive):
+    """Independent confirmation of a cadence, by autocorrelation.
+
+    Periodicity answers "are the inter-arrival gaps tightly clustered?" from
+    their dispersion (MAD). This answers a different, corroborating question:
+    "does the arrival TRAIN repeat at the period those gaps imply?" — by
+    autocorrelating a binned event train at the lag that matches the median
+    interval. The two can disagree in exactly the informative cases: a beacon
+    that occasionally skips a check-in inflates MAD (gaps of p, p, 2p, p) yet
+    its train still correlates sharply at lag p, so autocorrelation rescues a
+    cadence that pure dispersion would blur; and a single dense burst can look
+    regular by dispersion but shows no repeat, so autocorrelation withholds
+    the confirmation. It never INVENTS a period — it only tests the one the
+    intervals already imply, so it cannot lock onto a spurious harmonic.
+
+    WHY IT IS A SEPARATE, LOW-WEIGHT SIGNAL. It is corroboration for the
+    existing rarity-gated beacon rule, not a new gate: a high autocorrelation
+    peak alongside an established cadence is extra confidence, nothing fires on
+    it alone. `score` is the normalised autocorrelation peak (0..1) at the
+    period lag; it is only computed when there are enough cycles to mean
+    anything. Pure stdlib, deterministic, no baseline.
+    """
+
+    name = "cadence"
+    min_observations = 8
+
+    #: event-train resolution: bins per estimated period. A train sampled four
+    #: times per period resolves the repeat without exploding the bin count.
+    _BINS_PER_PERIOD = 4
+    #: fewest repeats before an autocorrelation peak means anything.
+    _MIN_CYCLES = 3
+    #: guard against a tiny period over a long span producing a huge train.
+    _MAX_BINS = 200_000
+
+    def __init__(self, direction: Optional[Direction] = None):
+        self.direction = direction
+
+    def compute(self, series: Series, ctx: Context) -> Optional[PrimitiveResult]:
+        if self.direction is not None:
+            series = series.filter(direction=self.direction)
+
+        ts = series.timestamps()
+        if len(ts) < self.min_observations:
+            return None
+        intervals = series.intervals()
+        if len(intervals) < self.min_observations - 1:
+            return None
+
+        period = median(intervals)
+        span = ts[-1] - ts[0]
+        if period <= 0 or span <= 0:
+            return None
+
+        bins_per_period = int(ctx.tunable(
+            "cadence.bins_per_period", self._BINS_PER_PERIOD))
+        bins_per_period = max(2, bins_per_period)
+        bin_width = period / bins_per_period
+        if bin_width <= 0:
+            return None
+
+        cycles = span / period
+        if cycles < self._MIN_CYCLES:
+            return None
+
+        nbins = int(span / bin_width) + 1
+        if nbins < bins_per_period * self._MIN_CYCLES or nbins > self._MAX_BINS:
+            return None
+
+        # Binned event train: how many arrivals fell in each slot.
+        train = [0.0] * nbins
+        start = ts[0]
+        for t in ts:
+            idx = int((t - start) / bin_width)
+            if idx >= nbins:
+                idx = nbins - 1
+            train[idx] += 1.0
+
+        # Mean-subtract, then autocorrelate. r(0) normalises the peak to 0..1.
+        mean = sum(train) / nbins
+        centred = [v - mean for v in train]
+        energy = sum(v * v for v in centred)
+        if energy <= 0:                         # all bins equal — no structure
+            return None
+
+        def autocorr(lag: int) -> float:
+            acc = 0.0
+            for i in range(nbins - lag):
+                acc += centred[i] * centred[i + lag]
+            return acc / energy
+
+        # Confirm the period the intervals imply: search only a tight band of
+        # lags around it, so this tests the known cadence rather than hunting
+        # for any lag that happens to correlate.
+        centre = bins_per_period
+        window = max(1, bins_per_period // 2)
+        best_peak = 0.0
+        best_lag = centre
+        for lag in range(max(2, centre - window), centre + window + 1):
+            if lag >= nbins:
+                break
+            peak = autocorr(lag)
+            if peak > best_peak:
+                best_peak = peak
+                best_lag = lag
+
+        return self._result(
+            score=clamp(best_peak),
+            features={
+                "cadence_peak": best_peak,
+                "cadence_period_s": best_lag * bin_width,
+                "cadence_cycles": cycles,
+                "cadence_lag_bins": float(best_lag),
+                "bin_width_s": bin_width,
+            },
+            sample_size=len(ts),
+            method="event-train-autocorrelation",
+            notes=("peak is the normalised autocorrelation at the period lag; "
+                   "corroborates periodicity, never fires alone",),
         )

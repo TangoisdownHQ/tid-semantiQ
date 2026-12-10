@@ -79,7 +79,7 @@ class _Flow:
                  "handshake", "handshake_overflow", "http",
                  "walk_out", "walk_in",
                  "client_grease", "client_alpn", "client_ciphers",
-                 "client_exts", "ssh_client", "ssh_server",
+                 "client_exts", "client_fp4", "ssh_client", "ssh_server",
                  "enterprise", "enterprise_done")
 
     def __init__(self, initiator: str, initiator_port: int, stream: int,
@@ -98,6 +98,7 @@ class _Flow:
         self.client_alpn: tuple = ()
         self.client_ciphers = 0
         self.client_exts = 0
+        self.client_fp4: Optional[str] = None
         #: SSH identification strings, read in the clear at session start —
         #: the one moment SSH names its software before encrypting.
         self.ssh_client: Optional[str] = None
@@ -574,6 +575,7 @@ class PcapSource(CaptureSource):
                 flow.client_alpn = hello.alpn
                 flow.client_ciphers = hello.cipher_count
                 flow.client_exts = len(hello.extensions)
+                flow.client_fp4 = hello.fp4 or None
 
         # SSH announces itself in the clear before encrypting: each side's
         # first bytes are an identification string naming its software. Read
@@ -938,6 +940,8 @@ def _tls_attrs(flow: _Flow) -> Dict[str, str]:
         attrs["tls_client_exts"] = str(flow.client_exts)
         if flow.client_alpn:
             attrs["tls_client_alpn"] = ",".join(flow.client_alpn)
+        if flow.client_fp4:
+            attrs["tls_client_fp4"] = flow.client_fp4
     if flow.tls_version is not None:
         attrs["tls_version"] = version_name(flow.tls_version)
     if flow.tls_cipher is not None:

@@ -32,7 +32,7 @@ dependency.
 
 ## Status
 
-**v0.1, working end-to-end.** 755 tests pass.
+**v0.1, working end-to-end.** 823 tests pass.
 
 - **Observation report** — the default output, and the point of the tool. A
   plain-language account of the capture, a timeline, conversations resolved to
@@ -45,7 +45,19 @@ dependency.
   detail. Suppress with `--no-narrative`; widen with `--top N`.
 - **Behavioural analysis** (`net`, `dns`) from metadata alone, no dependencies
   — cadence, jitter, volume asymmetry, cardinality, rarity, outcome failure
-  rate.
+  rate. Periodicity is cross-checked by an **autocorrelation of the arrival
+  train** at the period the intervals imply: a second, independent estimator
+  that confirms a true beacon (and survives the occasional skipped check-in
+  that would blur a dispersion test) without ever inventing a cadence or
+  firing on its own — it only adds confidence to the rarity-gated beacon rule.
+- **On-path / MITM synthesis** — the report fuses the passive interception
+  signals the capture already yields: an IP that resolved to more than one
+  hardware address (the ARP-cache-poisoning shape), a TLS certificate that
+  does not cover the name requested, and a self-signed certificate for a
+  public host. One alone is called a lead; the two kinds **together**
+  corroborate, and the verdict says so plainly — while naming the benign
+  causes (DHCP churn, VRRP/HSRP, captive portals) so it stays a question to
+  confirm, not a pronouncement.
 - **Endpoint naming from DNS answers** — the answer section is parsed (A,
   AAAA, CNAME chains, TTLs, with compression pointers), so an address can be
   named without ever having spoken TLS. On a real capture this took naming
@@ -183,7 +195,42 @@ dependency.
   sent and nothing scanned: this host's own addresses and MACs, the neighbours
   it has resolved (ARP/ND cache), its default gateway and DNS resolvers, and
   the TCP/UDP ports it is **listening on** — its own attack surface as the
-  kernel sees it. `--json` for the structured form.
+  kernel sees it. Each neighbour is **passively fingerprinted** from its MAC:
+  a hypervisor or container runtime (VMware, VirtualBox, QEMU/KVM, Xen,
+  Hyper-V, Docker) and a randomised/locally-administered address are named
+  with no data at all, and with an offline OUI dataset (`--enrich-oui`, the
+  Wireshark `manuf` or nmap format) the device's **maker** too — all from a
+  MAC the host already resolved, no probe sent. `--json` for the structured
+  form.
+- **Posture baseline + diff** (`semantiq.py posture`) — the dossier turned
+  into a **tripwire**. `posture --save` records the host's security-relevant
+  posture (addresses, default gateway, DNS resolvers, listening services,
+  resolved neighbours, and each interface's promiscuous/monitor-mode flags) to
+  a per-host file; a later plain `posture` re-reads it and prints **only what
+  changed**, severity-ranked. The dangerous transitions are named for what
+  they *mean*: a new gateway or resolver (**redirection**), an interface going
+  promiscuous or monitor (**a tap**), a neighbour's MAC moving under a stable
+  IP (**ARP spoofing**), a new listener (**new exposure**). Still a pure read
+  of `/proc` and `/sys` — the diff compares two passive snapshots and sends
+  nothing. `--json` for the change list; `--baseline PATH` for an explicit
+  file; **`posture --watch N`** re-reads every `N` seconds and streams changes
+  as they happen — continuous passive monitoring for a new tap, a moved
+  gateway or ARP spoofing, while still capturing nothing.
+- **Authorization scope** (`--scope FILE`, on `read` and `live`) — the other
+  half of the legal question the vantage verdict begins: not *who is a party*
+  but *were you authorised to look*. A short scope file declares the networks
+  and hosts in bounds and a reference to the paper that approved it. On a live
+  capture the tool **narrows the capture to those networks before a packet is
+  recorded** (a BPF compiled from the scope — enforcement, not advice); on any
+  analysis it **tags every address in or out of scope** and warns, at the top
+  of the report, when the capture reached a party that was never in bounds —
+  loudest for a public one.
+- **Evidence seal** (`--evidence FILE`, `--evidence-sign`) — turns a report
+  into a tamper-evident record. Writes a JSON manifest binding the SHA-256 of
+  the source capture and of the exact report produced to the tool's version
+  and git commit, the operator, the vantage, and the scope reference — a
+  chain of custody anyone handed the capture can recompute. Optionally
+  GPG-signed. It proves **integrity, not innocence**, and says so.
 - **Live capture** (`semantiq.py live <iface>`) — capture from an interface
   and interpret it exactly as a file. The tool **never needs root**: dumpcap
   already holds `CAP_NET_RAW` and is written to be run privileged, so the
@@ -207,7 +254,11 @@ dependency.
   ARP/ND cache) or *this host* — a passive join over the dossier, so a reader
   sees what a peer **is** to this machine instead of a bare IP. Bound with
   `--duration` / `--frames`, or Ctrl-C, which stops the capture and reports
-  what was seen rather than discarding it.
+  what was seen rather than discarding it. **`--on-posture-change`** turns the
+  posture baseline into a trigger: instead of capturing on a timer, the tool
+  holds — watching the host's posture passively — and starts the capture the
+  moment a change fires (`--trigger high|medium|low`, e.g. a new gateway, a
+  tap, or ARP spoofing), so a posture event becomes evidence.
 - **Wi-Fi / 802.11 captures** — a monitor-mode capture arrives as
   radiotap-wrapped 802.11 frames, not Ethernet; both are now decoded, so the
   IP traffic inside a data frame flows through the whole stack like any other
@@ -275,7 +326,14 @@ dependency.
   send it, library stacks mostly don't), ALPN, and list lengths, read as a
   coarse hedged family — never a product name, never intent. Two distinct
   stacks from one host is itself called out: two pieces of software are
-  originating TLS. The utls caveat prints with every reading.
+  originating TLS. The utls caveat prints with every reading. Each reading
+  carries a **legible handshake fingerprint** (`fp sq13dh2-…`) — the TLS
+  version (read from `supported_versions`, so a 1.3 client is not mislabelled
+  1.2), SNI presence, cipher/extension counts, first ALPN, then separate
+  cipher and extension+sig-alg hashes — for correlating the same stack across
+  captures or hosts. It is a **JA4-inspired layout with our own hash and
+  prefix**, deliberately not a JA4 string: JA4 proper is FoxIO-licensed and
+  this repository is Apache-2.0 (see the note near the bottom of this file).
 - **Passive OS fingerprint** — a host states its operating system's
   defaults in the first packet of every TCP connection, in the clear: the
   TTL it starts from, the receive window, the MSS, and which TCP options it
@@ -485,7 +543,7 @@ python3 semantiq.py read capture.pcap --trace 5
 python3 semantiq.py read capture.pcap --investigate 3
 
 # tests, and synthetic captures to try it on
-for t in tests/test_*.py; do PYTHONPATH=. python3 "$t"; done   # 755 tests
+for t in tests/test_*.py; do PYTHONPATH=. python3 "$t"; done   # 823 tests
 
 # measure detection-per-jitter + false positives against the real scorer
 python3 tools/calibrate.py

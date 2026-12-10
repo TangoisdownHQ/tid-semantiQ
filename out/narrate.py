@@ -306,6 +306,12 @@ def _overview(series, stats, source_name) -> List[str]:
         if identity.kernel:
             out.append(f"  host        {identity.kernel}")
         out.append(f"  captured    {_when(identity.captured_at)} (wall clock)")
+    # Engagement scope, when one was declared: the report records the
+    # authorisation it was produced under, so a saved report carries its own
+    # mandate and not just its findings.
+    scope = (stats or {}).get("scope")
+    if scope is not None:
+        out.append(f"  scope       {scope.summary()}")
     if stats:
         frames = int(stats.get("frames") or 0)
         decoded = int(stats.get("decoded") or 0)
@@ -584,6 +590,7 @@ def _host_detail(series, names, by_key, top_n, enricher=None,
                     ) if obs.attrs.get("tls_client_alpn") else (),
                     "ciphers": int(obs.attrs.get("tls_client_ciphers", 0) or 0),
                     "exts": int(obs.attrs.get("tls_client_exts", 0) or 0),
+                    "fp4": str(obs.attrs.get("tls_client_fp4", "")),
                     "channels": 0,
                 })
                 shape["channels"] += 1
@@ -685,6 +692,11 @@ def _host_detail(series, names, by_key, top_n, enricher=None,
                     f"{_plural(shape['channels'], 'channel')}: "
                     + "; ".join(profile.signals)
                 )
+                if shape.get("fp4"):
+                    # The fuller, legible handshake fingerprint — stable per
+                    # client stack, for correlating the same software across
+                    # captures or hosts. Our own layout, not JA4.
+                    out.append(f"    {'':<12}   fp {shape['fp4']}")
                 label = ""
             if len(ranked_fp) > 3:
                 out.append(f"    {'':<12} +{len(ranked_fp) - 3} more "
@@ -1856,6 +1868,46 @@ _DOMAIN_WORD = {
 }
 
 
+def _onpath_signals(series, stats):
+    """Collect passive signals consistent with an on-path (MITM) position.
+
+    Returns `(arp, tls)` — two lists of human strings. Everything here is read
+    from facts the capture already yielded: addresses that resolved to more
+    than one hardware address (the ARP-cache-poisoning shape), and TLS
+    certificates that an intercepting proxy produces — one that does not cover
+    the name the client asked for, or a self-signed certificate presented for
+    a public host. No signal is a verdict on its own; corroboration between
+    them is what matters, and benign causes exist for each.
+    """
+    arp: List[str] = []
+    conflicts = ((stats or {}).get("neighbors") or {}).get("conflicts") or []
+    for conflict in conflicts[:5]:
+        arp.append(f"{conflict['ip']} resolved to {len(conflict['claims'])} "
+                   "different hardware addresses during the capture")
+
+    tls: List[str] = []
+    seen_mismatch = set()
+    seen_self = set()
+    for one in series:
+        responder = one.channel.responder.value if one.channel.responder else ""
+        sni = one.channel.dims.get("sni", "") if one.channel.dims else ""
+        for obs in one:
+            attrs = obs.attrs
+            if "cert_covers_sni" not in attrs and "cert_self_signed" not in attrs:
+                continue
+            if attrs.get("cert_covers_sni") == "0" and sni and sni not in seen_mismatch:
+                seen_mismatch.add(sni)
+                tls.append(f"the certificate served for {sni} does not cover "
+                           "that name")
+            if (attrs.get("cert_self_signed") == "1" and responder
+                    and responder not in seen_self and _scope(responder) == "public"):
+                seen_self.add(responder)
+                tls.append(f"a self-signed certificate was presented for the "
+                           f"public host {responder}")
+            break           # cert facts are per-channel; one observation is enough
+    return arp, tls
+
+
 def _verdict(series, stats, names) -> List[str]:
     """One plain-English sentence classifying the whole capture.
 
@@ -1973,6 +2025,71 @@ def _verdict(series, stats, names) -> List[str]:
             out += _wrap(
                 f"Captured from {identity.summary()}; this host is a party to "
                 "the traffic, and directions below are relative to it.")
+
+    # Authorization scope — the other half of the legal question the vantage
+    # verdict begins. When a scope was declared, say how much of the capture
+    # fell inside it and warn, in the top section, about any party that was
+    # never in bounds. A capture that reached out of scope is an operational
+    # fact an assessor must not learn about after the fact.
+    scope = stats.get("scope")
+    if scope is not None:
+        all_ips = [v for v in sorted(inits | resps) if _looks_like_ip(v)]
+        in_scope, out_scope = scope.classify(all_ips)
+        # Addresses this host owns are the operator's own box, not a target —
+        # never a scope breach, so drop them from the out-of-scope tally.
+        own = stats.get("host_identity")
+        if own is not None:
+            out_scope = [a for a in out_scope if not own.owns(a)]
+        public_out = [a for a in out_scope if _scope(a) == "public"]
+        if out_scope:
+            where = scope.ref or "the engagement scope"
+            lead = (f"{len(out_scope)} address(es) in this capture are OUTSIDE "
+                    f"{where}")
+            if public_out:
+                shown = ", ".join(public_out[:5])
+                more = (f", and {len(public_out) - 5} more"
+                        if len(public_out) > 5 else "")
+                out += _wrap(
+                    f"{lead} — including public address(es) {shown}{more}. "
+                    "Capturing or acting on traffic to a party you were not "
+                    "authorised for is out of bounds; confirm the scope before "
+                    "relying on anything involving these.")
+            else:
+                out += _wrap(
+                    f"{lead}, though none is a public address — they are "
+                    "local or reserved (private, loopback, link-local or "
+                    "documentation space), not external targets. Confirm they "
+                    "are in scope regardless.")
+        elif in_scope:
+            out += _wrap(
+                f"All {len(in_scope)} address(es) in this capture are within "
+                f"{scope.ref or 'the declared scope'}.")
+
+    # On-path / MITM: fuse the passive signals. One alone is a lead; the two
+    # kinds together — a hardware-address conflict AND a TLS-interception
+    # symptom — corroborate, and that is said more plainly.
+    arp, tls = _onpath_signals(series, stats)
+    if arp and tls:
+        out += _wrap(
+            "Two independent on-path signals appear together: "
+            + arp[0] + ", and " + tls[0]
+            + ". Taken together these are consistent with a "
+            "machine-in-the-middle intercepting this traffic — a stronger "
+            "reading than either gives alone. Confirm it; the detail is in the "
+            "sections below.")
+    elif arp:
+        out += _wrap(
+            arp[0] + " — the shape of ARP cache poisoning, where a host "
+            "answers for an address that is not its own to sit in the middle "
+            "of its traffic. A DHCP reassignment, a replaced NIC or a "
+            "router-redundancy protocol (VRRP/HSRP) produces it too, so it is "
+            "a lead to confirm, not a verdict.")
+    elif tls:
+        out += _wrap(
+            "A TLS interception symptom is present: " + tls[0] + ". That is "
+            "what an intercepting proxy produces, though misconfiguration and "
+            "captive portals can too — confirm the certificate chain before "
+            "trusting the channel.")
     return out
 
 

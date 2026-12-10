@@ -86,11 +86,38 @@ def _cap_memory(limit_mb: int) -> None:
         print(f"could not set a {limit_mb} MB memory cap", file=sys.stderr)
 
 
+def _resolve_scope(args: argparse.Namespace) -> int:
+    """Load --scope once, validate it, and cache it on args._scope.
+
+    A malformed or empty scope is a loud failure (exit 2), never a silent
+    skip: an operator who passed --scope believes the capture is bounded, and
+    a scope that quietly failed to load would be worse than none. Returns 0
+    when there is no scope or it loaded cleanly, 2 on error.
+    """
+    args._scope = None
+    path = getattr(args, "scope", None)
+    if not path:
+        return 0
+    from core.scope import ScopeError, load_scope
+
+    try:
+        args._scope = load_scope(path)
+    except ScopeError as error:
+        print(f"scope: {error}", file=sys.stderr)
+        return 2
+    print(f"scope loaded ({args._scope.summary()})", file=sys.stderr)
+    return 0
+
+
 def cmd_read(args: argparse.Namespace) -> int:
     path = Path(args.capture)
     if not path.exists():
         print(f"no such capture: {path}", file=sys.stderr)
         return 2
+
+    rc = _resolve_scope(args)
+    if rc:
+        return rc
 
     if args.max_memory_mb:
         _cap_memory(args.max_memory_mb)
@@ -279,6 +306,17 @@ def cmd_live(args: argparse.Namespace) -> int:
         print(f"{error}", file=sys.stderr)
         return 2
 
+    rc = _resolve_scope(args)
+    if rc:
+        return rc
+
+    # Capture-on-trigger: hold here watching this host's posture, and only
+    # fall through to capture once a change at/above the trigger level
+    # appears. Disarming (timeout or Ctrl-C) exits without capturing.
+    if getattr(args, "on_posture_change", False):
+        if not _await_posture_trigger(args):
+            return 0
+
     if args.max_memory_mb:
         _cap_memory(args.max_memory_mb)
 
@@ -311,6 +349,21 @@ def cmd_live(args: argparse.Namespace) -> int:
         else:
             print("  --exclude-self-session: not in an SSH session "
                   "($SSH_CONNECTION unset); nothing excluded", file=sys.stderr)
+
+    # Authorization scope: narrow the capture to the in-bounds networks before
+    # a packet is recorded, so out-of-scope traffic is never written. This is
+    # enforcement, not advice — the strongest form the scope gate takes.
+    scope = getattr(args, "_scope", None)
+    if scope is not None:
+        scope_bpf = scope.bpf()
+        if scope_bpf:
+            bpf = f"({bpf}) and {scope_bpf}" if bpf else scope_bpf
+            print(f"  restricting capture to scope ({scope.summary()}) — "
+                  "out-of-scope traffic will not be recorded", file=sys.stderr)
+            if scope.host_names:
+                print("  note: scope host NAMES cannot be enforced in a capture "
+                      "filter (that would need a DNS lookup); they are checked "
+                      "in the report instead", file=sys.stderr)
 
     bound = []
     if args.duration:
@@ -372,6 +425,66 @@ def cmd_live(args: argparse.Namespace) -> int:
         args, series, stats, redactor,
         source_name=f"live:{args.iface}",
     )
+
+
+def _await_posture_trigger(args: argparse.Namespace) -> bool:
+    """Hold until this host's posture changes, for `live --on-posture-change`.
+
+    The payoff of the posture baseline (#2): instead of capturing on a timer,
+    capture on an EVENT. Poll the posture every `--poll` seconds, diff each
+    reading against the one before, and return True the moment a change at or
+    above `--trigger` severity appears — a new gateway or resolver, an
+    interface going promiscuous or into monitor mode, a neighbour's MAC moving
+    under a stable IP (ARP spoofing), a new listener. Lower-severity drift is
+    printed as it happens but does not fire. Returns False if `--arm-time`
+    elapses first, or on Ctrl-C, so the caller exits without capturing.
+
+    The watch itself is as passive as the dossier it reads; only the capture
+    it arms touches an interface, and that is the same `live` capture as ever.
+    """
+    from capture.host import (
+        _ts,
+        capture_posture,
+        changes_at_least,
+        diff_posture,
+    )
+
+    poll = max(1.0, args.poll)
+    trigger = args.trigger
+    deadline = (time.time() + args.arm_time) if args.arm_time else None
+
+    print(f"armed: watching this host's posture every {poll:g}s; a {trigger}"
+          f"-or-higher change triggers a capture on {args.iface}.",
+          file=sys.stderr)
+    print("  the watch is passive (reads /proc and /sys); Ctrl-C disarms "
+          "without capturing.", file=sys.stderr)
+
+    previous = capture_posture(args.iface)
+    try:
+        while True:
+            if deadline and time.time() >= deadline:
+                print(f"  no {trigger}-or-higher change in {args.arm_time:g}s "
+                      f"— disarming, nothing captured.", file=sys.stderr)
+                return False
+            time.sleep(poll)
+            current = capture_posture(args.iface)
+            changes = diff_posture(previous, current)
+            previous = current
+            if not changes:
+                continue
+            firing = changes_at_least(changes, trigger)
+            now = _ts(time.time())
+            for c in changes:
+                mark = "TRIGGER" if c in firing else "  ·    "
+                print(f"  [{now}] {mark} {c.severity:6} {c.message}",
+                      file=sys.stderr)
+            if firing:
+                print(f"  → {len(firing)} {trigger}-or-higher change(s); "
+                      f"starting capture on {args.iface}.", file=sys.stderr)
+                return True
+    except KeyboardInterrupt:
+        print("\n  disarmed (Ctrl-C) — no capture taken.", file=sys.stderr)
+        return False
 
 
 def _resolve_auto_interface(args: argparse.Namespace) -> "str | None":
@@ -553,6 +666,7 @@ def cmd_host(args: argparse.Namespace) -> int:
     from capture.host import (
         arp_table,
         default_gateways,
+        fingerprint_neighbours,
         host_identity,
         listening_services,
         render_host,
@@ -565,6 +679,13 @@ def cmd_host(args: argparse.Namespace) -> int:
     resolver_ips = resolvers()
     services = listening_services()
 
+    # Passive device fingerprints for the neighbours — maker from the OUI when
+    # an --enrich-oui dataset is loaded, VM/container/randomised classification
+    # regardless (that needs no data).
+    enricher = _build_enricher(args)
+    vendor_lookup = enricher.lookup_mac if enricher else None
+    fingerprints = fingerprint_neighbours(neighbors, vendor_lookup)
+
     if args.json:
         import json
 
@@ -576,13 +697,153 @@ def cmd_host(args: argparse.Namespace) -> int:
             "mac_count": len(identity.macs),
             "gateways": [{"iface": i, "ip": g} for i, g in gateways],
             "resolvers": resolver_ips,
-            "neighbors": [dataclasses.asdict(n) for n in neighbors],
+            "neighbors": [
+                {**dataclasses.asdict(n),
+                 "fingerprint": (dataclasses.asdict(fingerprints[n.ip])
+                                 if n.ip in fingerprints else None)}
+                for n in neighbors
+            ],
             "listening": [dataclasses.asdict(s) for s in services],
         }
         print(json.dumps(payload, indent=2))
         return 0
 
-    print(render_host(identity, neighbors, gateways, resolver_ips, services))
+    print(render_host(identity, neighbors, gateways, resolver_ips, services,
+                      fingerprints))
+    return 0
+
+
+def cmd_posture(args: argparse.Namespace) -> int:
+    """Baseline this host's posture, or show what changed since the baseline.
+
+    The dossier turned into a tripwire. `--save` records the host's
+    security-relevant posture (its addresses, gateway, resolvers, listening
+    services, resolved neighbours and interface capture-mode flags) to a
+    file; a later plain `posture` reads that baseline, gathers the posture
+    again, and prints only what changed — a new gateway or resolver, an
+    interface going promiscuous, a neighbour's MAC moving under a stable IP
+    (ARP spoofing), a new listener. Every bit of it is read from /proc and
+    /sys; the diff puts nothing on the wire.
+    """
+    import json
+
+    from capture.host import (
+        capture_posture,
+        default_baseline_path,
+        diff_posture,
+        posture_from_dict,
+        posture_to_dict,
+        render_posture_diff,
+    )
+
+    if getattr(args, "watch", None):
+        return _watch_posture(args)
+
+    current = capture_posture(getattr(args, "for_iface", None))
+    path = args.baseline or default_baseline_path(current.hostname)
+
+    if args.save:
+        try:
+            directory = os.path.dirname(path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            with open(path, "w") as handle:
+                json.dump(posture_to_dict(current), handle, indent=2)
+        except OSError as error:
+            print(f"could not write baseline to {path}: {error}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(posture_to_dict(current), indent=2))
+            return 0
+        print(f"baseline saved: {path}")
+        print(f"  {len(current.interfaces)} interface(s), "
+              f"{len(current.services)} listening, "
+              f"{len(current.neighbours)} neighbour(s), "
+              f"{len(current.gateways)} gateway(s), "
+              f"{len(current.resolvers)} resolver(s)")
+        print("re-run 'python3 semantiq.py posture' later to see what changed.")
+        return 0
+
+    baseline = None
+    if os.path.exists(path):
+        try:
+            with open(path) as handle:
+                baseline = posture_from_dict(json.load(handle))
+        except (OSError, ValueError, TypeError, KeyError):
+            baseline = None
+
+    if baseline is None:
+        if args.json:
+            print(json.dumps(posture_to_dict(current), indent=2))
+            return 0
+        print(f"no baseline recorded for {current.hostname} (looked in {path}).")
+        print(f"this host now: {len(current.interfaces)} interface(s), "
+              f"{len(current.services)} listening service(s), "
+              f"{len(current.neighbours)} neighbour(s), "
+              f"{len(current.gateways)} gateway(s), "
+              f"{len(current.resolvers)} resolver(s).")
+        print("record it as the baseline with:")
+        print("    python3 semantiq.py posture --save")
+        print("then re-run 'posture' to see what has drifted.")
+        return 0
+
+    changes = diff_posture(baseline, current)
+    if args.json:
+        print(json.dumps({
+            "hostname": current.hostname,
+            "baseline_at": baseline.captured_at,
+            "now": current.captured_at,
+            "changes": [dataclasses.asdict(c) for c in changes],
+        }, indent=2))
+        return 0
+
+    print(render_posture_diff(baseline, current, changes))
+    return 0
+
+
+def _watch_posture(args: argparse.Namespace) -> int:
+    """`posture --watch N`: re-read the posture every N seconds and print only
+    what changed since the previous reading — the continuous-monitoring
+    sibling of a one-shot `posture` diff, and of `interfaces --watch`.
+
+    Where `interfaces --watch` sees link-layer changes, this sees the whole
+    posture: a gateway or resolver that moved, an interface going promiscuous
+    or into monitor mode, a neighbour's MAC changing under a stable IP (ARP
+    spoofing), a service that started or stopped listening. Pure passive
+    reads throughout; it captures nothing. To capture when something fires,
+    use `live <iface> --on-posture-change` instead.
+    """
+    from capture.host import (
+        _ts,
+        capture_posture,
+        changes_at_least,
+        diff_posture,
+    )
+
+    interval = max(1.0, args.watch)
+    deadline = (time.time() + args.for_seconds) if args.for_seconds else None
+    floor = args.min_level
+    iface = getattr(args, "for_iface", None)
+
+    previous = capture_posture(iface)
+    stop = (f" for {args.for_seconds:g}s" if args.for_seconds
+            else " until Ctrl-C")
+    print(f"watching {previous.hostname} posture every {interval:g}s{stop} "
+          f"(showing {floor}-or-higher changes; passive, captures nothing).",
+          file=sys.stderr)
+    try:
+        while True:
+            if deadline and time.time() >= deadline:
+                break
+            time.sleep(interval)
+            current = capture_posture(iface)
+            changes = changes_at_least(diff_posture(previous, current), floor)
+            previous = current
+            now = _ts(time.time())
+            for c in changes:
+                print(f"[{now}] {c.severity:6} {c.category:9} {c.message}")
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
     return 0
 
 
@@ -595,6 +856,13 @@ def _analyse_and_report(args, series, stats, redactor, source_name: str) -> int:
     to — that equivalence is the only reason replaying a file is a valid
     test of streaming behaviour.
     """
+    # An authorized-scope object, when one was loaded, rides in the stats dict
+    # so the narrator can tag each address in or out of scope and warn when the
+    # capture reached a party that was never in bounds.
+    scope = getattr(args, "_scope", None)
+    if scope is not None:
+        stats = {**(stats or {}), "scope": scope}
+
     if args.baseline:
         baseline = SqliteBaseline(args.baseline)
         warm_up = None
@@ -760,6 +1028,39 @@ def _analyse_and_report(args, series, stats, redactor, source_name: str) -> int:
             return 2
         sent = ship_to_soc(args.soc_url, args.soc_key, findings, host=args.soc_host)
         print(f"shipped {sent} events to {args.soc_url}", file=sys.stderr)
+
+    if getattr(args, "evidence", None):
+        from core import evidence as _evidence
+
+        # The source file (a `read`; a live capture has none), the report the
+        # operator actually saw (report + narration, hashed even though it was
+        # printed), and every artifact file written above.
+        source_path = getattr(args, "capture", None)
+        artifact_paths = [getattr(args, name, None) for name in (
+            "html", "json", "wifi_csv", "wireshark_lua", "colorfilters",
+            "filters", "bpf")]
+        sealed_report = report_text + ("\n" + narration_text
+                                       if narration_text else "")
+        manifest = _evidence.build_manifest(
+            source=source_path, report_text=sealed_report,
+            artifact_paths=[p for p in artifact_paths if p],
+            stats=stats, scope=getattr(args, "_scope", None))
+        try:
+            _evidence.write_manifest(manifest, args.evidence)
+        except OSError as error:
+            print(f"could not write evidence manifest to {args.evidence}: "
+                  f"{error}", file=sys.stderr)
+        else:
+            print(f"\n{_evidence.render_manifest(manifest)}", file=sys.stderr)
+            print(f"wrote {args.evidence}", file=sys.stderr)
+            if getattr(args, "evidence_sign", False):
+                sig = _evidence.sign_manifest(args.evidence)
+                if sig:
+                    print(f"signed: {sig}", file=sys.stderr)
+                else:
+                    print("evidence --evidence-sign: gpg signing failed or "
+                          "unavailable; the manifest stands on its hashes",
+                          file=sys.stderr)
 
     return 0
 
@@ -1199,6 +1500,24 @@ def _add_shared_flags(parser: argparse.ArgumentParser) -> None:
         "--baseline",
         help="SQLite channel-history file, for rarity",
     )
+    parser.add_argument(
+        "--scope", metavar="FILE",
+        help="an authorization scope file (net:/host:/ref:/not-before: lines). "
+             "Live capture is narrowed to the in-scope networks before "
+             "recording; the report tags every address in or out of scope and "
+             "warns when the capture reached a party that was never in bounds",
+    )
+    parser.add_argument(
+        "--evidence", metavar="FILE",
+        help="after the report, write a tamper-evident JSON manifest: SHA-256 "
+             "of the source capture and of the report, plus provenance (tool "
+             "version, git commit, operator, vantage, scope) — a chain of "
+             "custody anyone can recompute",
+    )
+    parser.add_argument(
+        "--evidence-sign", action="store_true",
+        help="also GPG detach-sign the evidence manifest (best-effort)",
+    )
     parser.add_argument("--burst-gap", type=float, default=0.050)
     parser.add_argument("--retain-payloads", action="store_true")
     parser.add_argument("--unsafe-show-secrets", action="store_true")
@@ -1271,6 +1590,21 @@ def main(argv=None) -> int:
         "--baseline",
         help="SQLite channel-history file. Without it, rarity-gated rules "
              "cannot fire.",
+    )
+    read.add_argument(
+        "--scope", metavar="FILE",
+        help="an authorization scope file (net:/host:/ref: lines); the report "
+             "tags each address in or out of scope and warns on out-of-scope "
+             "parties",
+    )
+    read.add_argument(
+        "--evidence", metavar="FILE",
+        help="write a tamper-evident JSON manifest (SHA-256 of the capture and "
+             "the report, plus provenance) — a recomputable chain of custody",
+    )
+    read.add_argument(
+        "--evidence-sign", action="store_true",
+        help="also GPG detach-sign the evidence manifest (best-effort)",
     )
     read.add_argument(
         "--http",
@@ -1617,6 +1951,29 @@ def main(argv=None) -> int:
         "--tool", default=None, choices=("dumpcap", "tcpdump"),
         help="capture program to use (default: dumpcap if present)",
     )
+    live.add_argument(
+        "--on-posture-change", action="store_true",
+        help="don't capture immediately — wait, watching this host's posture "
+             "passively, and start the capture only when a change fires "
+             "(see --trigger). Pairs with --duration/--frames to bound the "
+             "capture the trigger starts. Turns a posture event into evidence.",
+    )
+    live.add_argument(
+        "--poll", type=float, default=10.0, metavar="SECONDS",
+        help="with --on-posture-change, re-read the posture every SECONDS "
+             "(default: 10)",
+    )
+    live.add_argument(
+        "--trigger", default="high", choices=("high", "medium", "low"),
+        help="with --on-posture-change, the lowest severity that fires the "
+             "capture (default: high — new gateway/resolver, a new tap, or "
+             "ARP spoofing)",
+    )
+    live.add_argument(
+        "--arm-time", type=float, default=None, metavar="SECONDS",
+        help="with --on-posture-change, give up and exit if nothing fires "
+             "within SECONDS (default: wait until Ctrl-C)",
+    )
     _add_shared_flags(live)
     live.set_defaults(func=cmd_live)
 
@@ -1674,10 +2031,72 @@ def main(argv=None) -> int:
         ),
     )
     host.add_argument(
+        "--enrich-oui", metavar="MANUF",
+        help="an offline MAC-vendor dataset (Wireshark 'manuf' or nmap "
+             "mac-prefixes) used to name each neighbour's maker; "
+             "VM/container/randomised-MAC classification works without it",
+    )
+    host.add_argument(
         "--json", action="store_true",
         help="emit the dossier as JSON instead of the report",
     )
     host.set_defaults(func=cmd_host)
+
+    posture = sub.add_parser(
+        "posture",
+        help="baseline this host's posture and show what changed since",
+        description=(
+            "Record this host's security-relevant posture to a file, or show "
+            "what has changed since that baseline. The posture is the subset "
+            "of the dossier whose CHANGE matters: own addresses, default "
+            "gateway, DNS resolvers, listening TCP/UDP services, resolved "
+            "neighbours, and each interface's promiscuous/monitor-mode flags. "
+            "Run 'posture --save' once on a known-good host (a fresh VM, say); "
+            "run plain 'posture' later to diff the live posture against it. It "
+            "names the dangerous transitions for what they mean — a new "
+            "gateway or resolver (redirection), an interface going promiscuous "
+            "or monitor (a tap), a neighbour's MAC moving under a stable IP "
+            "(ARP spoofing), a new listener (new exposure). Read entirely from "
+            "/proc and /sys: the diff sends nothing and scans nothing."
+        ),
+    )
+    posture.add_argument(
+        "--save", action="store_true",
+        help="record the current posture as the baseline (to --baseline, or "
+             "the default per-host path) instead of diffing against it",
+    )
+    posture.add_argument(
+        "--baseline", metavar="PATH", default=None,
+        help="baseline file to read or write "
+             "(default: ~/.local/state/tid-semantiq/posture-<host>.json)",
+    )
+    posture.add_argument(
+        "--for", dest="for_iface", metavar="IFACE", default=None,
+        help="record IFACE as the capture vantage in the posture",
+    )
+    posture.add_argument(
+        "--watch", type=float, default=None, metavar="SECONDS",
+        help="re-read the posture every SECONDS and print only what changed "
+             "since the previous reading — continuous passive monitoring "
+             "(ARP-spoofing, a new tap, a moved gateway). Captures nothing; "
+             "to capture on a change, use 'live <iface> --on-posture-change'",
+    )
+    posture.add_argument(
+        "--for-time", dest="for_seconds", type=float, default=None,
+        metavar="SECONDS",
+        help="with --watch, stop watching after this many seconds "
+             "(default: until Ctrl-C)",
+    )
+    posture.add_argument(
+        "--min-level", default="low", choices=("high", "medium", "low", "info"),
+        help="with --watch, the lowest severity to print (default: low — "
+             "drops routine ARP-cache aging and other 'info' churn)",
+    )
+    posture.add_argument(
+        "--json", action="store_true",
+        help="emit the posture (with --save) or the change list as JSON",
+    )
+    posture.set_defaults(func=cmd_posture)
 
     monitor = sub.add_parser(
         "monitor",

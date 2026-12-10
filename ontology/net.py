@@ -45,6 +45,16 @@ NET = Ontology(
                     add=0.05,
                     because="volume is strongly outbound for a callback channel",
                 ),
+                # Autocorrelation independently confirms the period the
+                # intervals imply — a different estimator agreeing with
+                # periodicity, so it adds confidence rather than re-stating it.
+                # Small and additive: it never gates and never fires alone.
+                Boost(
+                    when=Condition("cadence", ">=", 0.60),
+                    add=0.05,
+                    because="autocorrelation of the arrival train confirms the "
+                            "cadence at the implied period",
+                ),
             ),
             refs=("attack:T1071.001", "attack:T1573"),
             min_confidence=0.60,

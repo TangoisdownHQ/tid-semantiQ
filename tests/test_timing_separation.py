@@ -17,7 +17,7 @@ import random
 
 from capture.base import BurstAssembler
 from core.model import Channel, Context, Direction, Entity, Observation, Series
-from core.primitives.timing import Burstiness, Jitter, Periodicity
+from core.primitives.timing import Burstiness, Cadence, Jitter, Periodicity
 
 SEED = 1337
 CTX = Context(now=1_700_000_000.0)
@@ -262,6 +262,50 @@ def report():
     for label, score, period, ratio, jitter in rows:
         print(f"{label:<{width}}  {period}  {ratio}   {jitter}      {score}")
     print()
+
+
+# --------------------------------------------------------------------------
+# Cadence — autocorrelation confirmation of a period
+# --------------------------------------------------------------------------
+
+
+def test_cadence_confirms_a_clean_beacon():
+    prim = Cadence(direction=Direction.EGRESS)
+    result = prim.run(_series([60.0] * 40), CTX)
+    assert result is not None
+    assert result.score > 0.7, result.score
+    # it recovered the period it was testing
+    assert abs(result.features["cadence_period_s"] - 60.0) <= 20.0
+
+
+def test_cadence_separates_a_beacon_from_memoryless_noise():
+    prim = Cadence(direction=Direction.EGRESS)
+    rng = random.Random(SEED)
+    beacon = prim.run(_series(_jittered(60.0, 0.20, 40, rng)), CTX)
+    noise = prim.run(_series([rng.expovariate(1 / 60.0) for _ in range(40)]), CTX)
+    assert beacon is not None and noise is not None
+    assert beacon.score > noise.score + 0.2, (beacon.score, noise.score)
+
+
+def test_cadence_survives_a_skipped_check_in():
+    """A beacon that misses the occasional callback keeps its grid: the
+    autocorrelation peak at the period lag must survive a few doubled gaps."""
+    intervals = ([60.0] * 12) + [120.0] + ([60.0] * 12) + [120.0] + ([60.0] * 12)
+    result = Cadence(direction=Direction.EGRESS).run(_series(intervals), CTX)
+    assert result is not None
+    assert result.score > 0.5, result.score
+
+
+def test_cadence_is_none_without_enough_cycles():
+    # six arrivals is below min_observations; no autocorrelation is attempted.
+    assert Cadence(direction=Direction.EGRESS).run(_series([60.0] * 5), CTX) is None
+
+
+def test_cadence_is_in_the_net_stack():
+    from core.primitives import stack_for
+
+    names = {p.name for p in stack_for("net")}
+    assert "cadence" in names
 
 
 def _run_all():

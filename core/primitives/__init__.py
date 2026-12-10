@@ -22,13 +22,14 @@ from core.primitives.structure import (
     SequenceOrder,
 )
 from core.primitives.latency import ResponseTimeDifferential
-from core.primitives.timing import Burstiness, Jitter, Periodicity
+from core.primitives.timing import Burstiness, Cadence, Jitter, Periodicity
 
 __all__ = [
     "Primitive",
     "Periodicity",
     "Jitter",
     "Burstiness",
+    "Cadence",
     "Asymmetry",
     "Fanout",
     "ResponseTimeDifferential",
@@ -56,6 +57,7 @@ STACKS: Dict[str, Sequence[Primitive]] = {
     "net": (
         Periodicity(direction=Direction.EGRESS),
         Jitter(direction=Direction.EGRESS),
+        Cadence(direction=Direction.EGRESS),
         Burstiness(),
         Asymmetry(),
         Rarity(),

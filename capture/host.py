@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import re
 import socket
 import struct
 import time
@@ -37,7 +38,14 @@ __all__ = [
     "HostIdentity", "Neighbor", "Service",
     "host_identity", "arp_table", "default_gateways", "resolvers",
     "listening_services", "ssh_session_bpf", "render_host", "host_roles",
+    "HostPosture", "PostureChange", "capture_posture", "diff_posture",
+    "posture_to_dict", "posture_from_dict", "render_posture_diff",
+    "default_baseline_path", "changes_at_least", "SEVERITIES",
+    "DeviceFingerprint", "fingerprint_mac", "fingerprint_neighbours",
 ]
+
+#: Severity names, most severe first — the vocabulary a caller thresholds on.
+SEVERITIES = ("high", "medium", "low", "info")
 
 _SIOCGIFADDR = 0x8915                   # linux/sockios.h — get interface address
 _PROC_NET = "/proc/net"
@@ -196,6 +204,108 @@ class Service:
     proto: str                          # tcp|tcp6|udp|udp6
     ip: str
     port: int
+
+
+# --------------------------------------------------------------------------
+# passive device fingerprinting — what the neighbours this host knows ARE
+#
+# A NEIGHBOUR IN THE ARP CACHE IS AN IP AND A MAC, AND THE MAC IS A CLUE.
+# Its first three octets are the OUI, which an offline vendor table turns
+# into a maker; two bits of its first octet say whether it is a real burned-in
+# address at all; and a handful of OUIs belong to hypervisors and container
+# runtimes rather than to any physical NIC. None of that costs a packet — it
+# reads a MAC the host already resolved and reasons about it. It complements
+# capture/osfp.py, which fingerprints an OS from captured TCP SYNs: that needs
+# traffic, this needs only the cache. No probe is ever sent.
+# --------------------------------------------------------------------------
+
+#: Globally- and locally-administered OUIs that belong to virtualisation
+#: rather than to a physical NIC. Checked before the locally-administered
+#: test, because several of these (QEMU 52:54:00, Docker 02:42, VirtualBox
+#: 0a:00:27) set the locally-administered bit and would otherwise read as a
+#: bare "randomised MAC". Keys are lower-case hex, no separators.
+_VIRTUAL_OUIS = {
+    "000569": "VMware", "000c29": "VMware",
+    "001c14": "VMware", "005056": "VMware",
+    "080027": "VirtualBox", "0a0027": "VirtualBox",
+    "525400": "QEMU/KVM",
+    "00163e": "Xen",
+    "00155d": "Microsoft Hyper-V",
+    "001c42": "Parallels",
+    "0242": "Docker",
+}
+
+
+@dataclasses.dataclass
+class DeviceFingerprint:
+    """A passive guess at what a neighbour is, from its MAC alone."""
+
+    mac: str
+    oui: str                            # "aa:bb:cc", or "" when not a full MAC
+    vendor: str                         # resolved maker, or "" when unknown
+    kind: str                           # physical|virtual|randomized|multicast|unknown
+    detail: str                         # short human label for a report
+
+
+def _virtual_vendor(hexmac: str) -> Optional[str]:
+    for prefix in sorted(_VIRTUAL_OUIS, key=len, reverse=True):
+        if hexmac.startswith(prefix):
+            return _VIRTUAL_OUIS[prefix]
+    return None
+
+
+def fingerprint_mac(mac: str, vendor_lookup=None) -> DeviceFingerprint:
+    """Classify one MAC, passively.
+
+    `vendor_lookup`, when given, is a callable `mac -> Optional[str]` (the
+    enricher's OUI table, loaded from --enrich-oui); it supplies the maker
+    name for a real, globally-administered NIC. Everything else — a
+    hypervisor/container OUI, a randomised or locally-administered address, a
+    multicast address — is decided from the MAC's own bits and needs no data
+    at all, so a useful answer comes back even with no OUI file loaded.
+    """
+    hexmac = re.sub(r"[^0-9a-f]", "", (mac or "").lower())
+    if len(hexmac) < 12:
+        return DeviceFingerprint(mac or "", "", "", "unknown", "no MAC resolved")
+
+    oui = ":".join(hexmac[i:i + 2] for i in range(0, 6, 2))
+    first_octet = int(hexmac[:2], 16)
+
+    if first_octet & 0x01:              # multicast/broadcast bit
+        return DeviceFingerprint(
+            mac, oui, "", "multicast",
+            "multicast/broadcast address — not a single device")
+
+    virtual = _virtual_vendor(hexmac)
+    if virtual:
+        return DeviceFingerprint(
+            mac, oui, virtual, "virtual", f"{virtual} virtual interface")
+
+    if first_octet & 0x02:              # locally-administered bit
+        return DeviceFingerprint(
+            mac, oui, "", "randomized",
+            "locally-administered MAC — a randomised privacy address, "
+            "or a VM/container")
+
+    vendor = vendor_lookup(mac) if vendor_lookup else None
+    if vendor:
+        return DeviceFingerprint(mac, oui, vendor, "physical", vendor)
+    return DeviceFingerprint(
+        mac, oui, "", "physical", f"unknown vendor (OUI {oui})")
+
+
+def fingerprint_neighbours(
+    neighbours: Sequence["Neighbor"],
+    vendor_lookup=None,
+) -> Dict[str, DeviceFingerprint]:
+    """ip -> DeviceFingerprint for every resolved neighbour (incomplete ARP
+    entries carry no MAC, so they are skipped)."""
+    out: Dict[str, DeviceFingerprint] = {}
+    for n in neighbours:
+        if n.incomplete:
+            continue
+        out[n.ip] = fingerprint_mac(n.mac, vendor_lookup)
+    return out
 
 
 def _hex_to_ipv4(token: str) -> Optional[str]:
@@ -427,8 +537,13 @@ def render_host(
     gateways: Sequence[Tuple[str, str]],
     resolver_ips: Sequence[str],
     services: Sequence[Service],
+    fingerprints: Optional[Dict[str, "DeviceFingerprint"]] = None,
 ) -> str:
-    """The passive host dossier: who we are, who we know, what we expose."""
+    """The passive host dossier: who we are, who we know, what we expose.
+
+    `fingerprints` (ip -> DeviceFingerprint), when given, annotates each
+    neighbour with a passive device guess — a maker from the OUI, or a
+    hypervisor/container/randomised-MAC classification that needs no data."""
     lines: List[str] = []
     lines.append(f"tid-semantiQ — host dossier  ({identity.hostname})")
     lines.append("read passively from /proc and /sys — no packet sent, no scan")
@@ -468,8 +583,15 @@ def render_host(
                     if len(neighbors) > len(resolved) else "") + "):")
     if resolved:
         width = max(len(n.ip) for n in resolved)
+        fp_map = fingerprints or {}
         for n in sorted(resolved, key=lambda x: _ip_sort_key(x.ip)):
-            lines.append(f"  {n.ip.ljust(width)}  {n.mac}  ({n.iface})")
+            fp = fp_map.get(n.ip)
+            tag = ""
+            if fp and fp.detail and fp.kind != "physical":
+                tag = f"  {fp.detail}"
+            elif fp and fp.vendor:
+                tag = f"  {fp.vendor}"
+            lines.append(f"  {n.ip.ljust(width)}  {n.mac}  ({n.iface}){tag}")
     else:
         lines.append("  none — this host has not resolved any neighbour yet")
     lines.append("")
@@ -491,3 +613,307 @@ def _ip_sort_key(ip: str):
         return (0, tuple(int(o) for o in ip.split(".")))
     except ValueError:
         return (1, ip)
+
+
+# --------------------------------------------------------------------------
+# posture baseline + diff — what changed about this host since last time
+#
+# THE DOSSIER IS A SNAPSHOT; THIS MAKES IT A TRIPWIRE. Record the host's
+# security-relevant posture once (on a known-good VM, say), then on a later
+# run diff against that baseline. The transitions that matter are named for
+# what they mean, not just what they are: a new default gateway or resolver
+# is a redirection; an interface entering promiscuous or monitor mode is
+# someone starting to capture; a neighbour whose MAC changed under a stable
+# IP is the classic ARP-spoofing signature. Everything is still a pure read
+# of /proc and /sys — the diff sends nothing and scans nothing; it only
+# compares two passive snapshots.
+# --------------------------------------------------------------------------
+
+#: Severity rank, highest first, for sorting the change list and for a
+#: trigger (the capture-on-change step) to threshold on.
+_SEV_RANK = {"high": 3, "medium": 2, "low": 1, "info": 0}
+
+
+@dataclasses.dataclass
+class HostPosture:
+    """A serialisable snapshot of this host's security-relevant posture.
+
+    Deliberately narrower than the full dossier: only the facts whose CHANGE
+    is worth an alert, each in a form that diffs cleanly. Link-local
+    addresses are dropped (they are derived and noisy); ARP entries are kept
+    only when resolved (an incomplete entry is a question, not a fact)."""
+
+    hostname: str
+    kernel: str
+    captured_at: float
+    ipv4: List[str]                      # sorted, non-link-local
+    ipv6: List[str]                      # sorted, non-link-local
+    gateways: List[Tuple[str, str]]      # (iface, ip)
+    resolvers: List[str]
+    neighbours: Dict[str, str]           # ip -> mac, resolved only
+    services: List[Tuple[str, str, int]]  # (proto, ip, port)
+    interfaces: Dict[str, Dict[str, object]]  # name -> {promisc,monitor,up,mac,kind}
+
+
+@dataclasses.dataclass
+class PostureChange:
+    """One difference between a baseline and the current posture."""
+
+    severity: str                        # high|medium|low|info
+    category: str                        # gateway|resolver|interface|service|neighbour|identity
+    message: str
+
+
+def capture_posture(iface: Optional[str] = None) -> HostPosture:
+    """Gather the current posture, passively, from the dossier readers."""
+    from capture.live import inventory_interfaces
+
+    identity = host_identity(iface)
+    neighbours = arp_table()
+    gateways = default_gateways()
+    resolver_ips = resolvers()
+    services = listening_services()
+    interfaces, _extras = inventory_interfaces(probe=False)
+
+    return HostPosture(
+        hostname=identity.hostname,
+        kernel=identity.kernel,
+        captured_at=identity.captured_at,
+        ipv4=sorted(a for a in identity.ipv4 if not _is_link_local(a)),
+        ipv6=sorted(a for a in identity.ipv6 if not _is_link_local(a)),
+        gateways=[(i, g) for i, g in gateways],
+        resolvers=list(resolver_ips),
+        neighbours={n.ip: n.mac for n in neighbours if not n.incomplete},
+        services=sorted({(s.proto, s.ip, s.port) for s in services}),
+        interfaces={
+            itf.name: {
+                "promisc": itf.promisc,
+                "monitor": itf.is_monitor,
+                "up": itf.is_up,
+                "mac": itf.mac,
+                "kind": itf.kind,
+            }
+            for itf in interfaces
+        },
+    )
+
+
+def posture_to_dict(posture: HostPosture) -> Dict[str, object]:
+    """A JSON-ready dict — tuples flattened to named fields so a stored
+    baseline is readable and stable across versions."""
+    return {
+        "schema": 1,
+        "hostname": posture.hostname,
+        "kernel": posture.kernel,
+        "captured_at": posture.captured_at,
+        "ipv4": list(posture.ipv4),
+        "ipv6": list(posture.ipv6),
+        "gateways": [{"iface": i, "ip": g} for i, g in posture.gateways],
+        "resolvers": list(posture.resolvers),
+        "neighbours": dict(posture.neighbours),
+        "services": [{"proto": pr, "ip": ip, "port": port}
+                     for pr, ip, port in posture.services],
+        "interfaces": dict(posture.interfaces),
+    }
+
+
+def posture_from_dict(data: Dict[str, object]) -> HostPosture:
+    """Rebuild a HostPosture from `posture_to_dict`'s output, tolerant of a
+    partial or older file (missing keys come back empty, not as an error)."""
+    gateways = [(g.get("iface", ""), g.get("ip", ""))
+                for g in (data.get("gateways") or [])]
+    services = [(s.get("proto", ""), s.get("ip", ""), int(s.get("port", 0)))
+                for s in (data.get("services") or [])]
+    return HostPosture(
+        hostname=str(data.get("hostname", "")),
+        kernel=str(data.get("kernel", "")),
+        captured_at=float(data.get("captured_at") or 0.0),
+        ipv4=list(data.get("ipv4") or []),
+        ipv6=list(data.get("ipv6") or []),
+        gateways=gateways,
+        resolvers=list(data.get("resolvers") or []),
+        neighbours=dict(data.get("neighbours") or {}),
+        services=services,
+        interfaces=dict(data.get("interfaces") or {}),
+    )
+
+
+def diff_posture(old: HostPosture, new: HostPosture) -> List[PostureChange]:
+    """Every difference between two postures, most severe first.
+
+    A pure comparison of two already-gathered snapshots. The severities
+    encode operational meaning: a new gateway/resolver or a MAC that moved
+    under a stable IP is `high` because it is how redirection and ARP
+    spoofing look from the host; a new listener or address is `medium`
+    (new surface); a new neighbour is `low`; anything going away is `info`.
+    """
+    changes: List[PostureChange] = []
+
+    # own addresses
+    for fam, old_set, new_set in (
+        ("IPv4", set(old.ipv4), set(new.ipv4)),
+        ("IPv6", set(old.ipv6), set(new.ipv6)),
+    ):
+        for addr in sorted(new_set - old_set):
+            changes.append(PostureChange(
+                "medium", "identity", f"this host gained {fam} address {addr}"))
+        for addr in sorted(old_set - new_set):
+            changes.append(PostureChange(
+                "low", "identity", f"this host lost {fam} address {addr}"))
+
+    # gateways — a changed default route is a redirection of everything
+    old_gw = {g for _i, g in old.gateways}
+    new_gw = {g for _i, g in new.gateways}
+    for gw in sorted(new_gw - old_gw):
+        changes.append(PostureChange(
+            "high", "gateway",
+            f"new default gateway {gw} — all off-link traffic now routes "
+            f"through it; confirm it is yours"))
+    for gw in sorted(old_gw - new_gw):
+        changes.append(PostureChange(
+            "high", "gateway", f"default gateway {gw} is gone"))
+
+    # resolvers — a changed resolver is a redirection of every name lookup
+    old_res = set(old.resolvers)
+    new_res = set(new.resolvers)
+    for res in sorted(new_res - old_res):
+        changes.append(PostureChange(
+            "high", "resolver",
+            f"new DNS resolver {res} — name lookups now go here; "
+            f"confirm it is yours"))
+    for res in sorted(old_res - new_res):
+        changes.append(PostureChange(
+            "medium", "resolver", f"DNS resolver {res} removed"))
+
+    # interfaces — appearances, and the capture-mode / MAC transitions
+    for name in sorted(set(new.interfaces) - set(old.interfaces)):
+        itf = new.interfaces[name]
+        monitor = bool(itf.get("monitor"))
+        changes.append(PostureChange(
+            "high" if monitor else "medium", "interface",
+            f"interface {name} appeared ({itf.get('kind', '?')}"
+            + (", in MONITOR MODE" if monitor else "") + ")"))
+    for name in sorted(set(old.interfaces) - set(new.interfaces)):
+        changes.append(PostureChange(
+            "info", "interface", f"interface {name} removed"))
+    for name in sorted(set(old.interfaces) & set(new.interfaces)):
+        o, n = old.interfaces[name], new.interfaces[name]
+        if not o.get("promisc") and n.get("promisc"):
+            changes.append(PostureChange(
+                "high", "interface",
+                f"{name} entered promiscuous mode — something is capturing here"))
+        elif o.get("promisc") and not n.get("promisc"):
+            changes.append(PostureChange(
+                "info", "interface", f"{name} left promiscuous mode"))
+        if not o.get("monitor") and n.get("monitor"):
+            changes.append(PostureChange(
+                "high", "interface",
+                f"{name} entered monitor mode — raw 802.11 capture"))
+        elif o.get("monitor") and not n.get("monitor"):
+            changes.append(PostureChange(
+                "info", "interface", f"{name} left monitor mode"))
+        mac_o, mac_n = o.get("mac"), n.get("mac")
+        if mac_o and mac_n and mac_o != mac_n:
+            changes.append(PostureChange(
+                "high", "interface",
+                f"{name} MAC changed {mac_o} -> {mac_n}"))
+
+    # listening services — new exposure
+    old_svc = {tuple(s) for s in old.services}
+    new_svc = {tuple(s) for s in new.services}
+    for proto, ip, port in sorted(new_svc - old_svc):
+        scope = "all interfaces" if ip in ("0.0.0.0", "::") else ip
+        changes.append(PostureChange(
+            "medium", "service",
+            f"new listening service {proto} {port} on {scope}"))
+    for proto, ip, port in sorted(old_svc - new_svc):
+        scope = "all interfaces" if ip in ("0.0.0.0", "::") else ip
+        changes.append(PostureChange(
+            "info", "service",
+            f"stopped listening {proto} {port} on {scope}"))
+
+    # neighbours — new devices, and the ARP-spoofing signature
+    for ip in sorted(set(new.neighbours) - set(old.neighbours), key=_ip_sort_key):
+        mac = new.neighbours[ip]
+        # A passive device guess from the MAC alone — no OUI data needed for
+        # the VM/container/randomised classes, so a bare diff still names them.
+        fp = fingerprint_mac(mac)
+        hint = f" — {fp.detail}" if fp.kind in (
+            "virtual", "randomized", "multicast") else ""
+        changes.append(PostureChange(
+            "low", "neighbour", f"new neighbour {ip} at {mac}{hint}"))
+    for ip in sorted(set(old.neighbours) - set(new.neighbours), key=_ip_sort_key):
+        changes.append(PostureChange(
+            "info", "neighbour", f"neighbour {ip} aged out of the ARP cache"))
+    for ip in sorted(set(old.neighbours) & set(new.neighbours), key=_ip_sort_key):
+        if old.neighbours[ip] != new.neighbours[ip]:
+            changes.append(PostureChange(
+                "high", "neighbour",
+                f"neighbour {ip} MAC changed {old.neighbours[ip]} -> "
+                f"{new.neighbours[ip]} — possible ARP spoofing"))
+
+    changes.sort(key=lambda c: -_SEV_RANK.get(c.severity, 0))
+    return changes
+
+
+def changes_at_least(
+    changes: Sequence[PostureChange],
+    level: str,
+) -> List[PostureChange]:
+    """The subset of `changes` at or above `level` severity.
+
+    The trigger primitive for capture-on-change: a posture watcher fires when
+    this returns anything. An unknown level is treated as 'high' so a typo
+    never silently arms on everything."""
+    floor = _SEV_RANK.get(level, _SEV_RANK["high"])
+    return [c for c in changes if _SEV_RANK.get(c.severity, 0) >= floor]
+
+
+def _ts(epoch: float) -> str:
+    if not epoch:
+        return "unknown time"
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(epoch))
+
+
+def render_posture_diff(
+    old: HostPosture,
+    new: HostPosture,
+    changes: Sequence[PostureChange],
+) -> str:
+    """The `posture` report: what changed about this host since the baseline."""
+    lines: List[str] = []
+    lines.append(f"tid-semantiQ — posture diff  ({new.hostname})")
+    lines.append(f"baseline {_ts(old.captured_at)}  →  now {_ts(new.captured_at)}")
+    lines.append("read passively from /proc and /sys — no packet sent, no scan")
+    lines.append("")
+
+    if not changes:
+        lines.append("no change — this host's posture matches the baseline.")
+        return "\n".join(lines)
+
+    counts: Dict[str, int] = {}
+    for c in changes:
+        counts[c.severity] = counts.get(c.severity, 0) + 1
+    order = sorted(counts, key=lambda s: -_SEV_RANK.get(s, 0))
+    tally = ", ".join(f"{counts[s]} {s}" for s in order)
+    total = len(changes)
+    lines.append(f"{total} change{'s' if total != 1 else ''} since baseline: {tally}")
+    if counts.get("high"):
+        lines.append("  high-severity changes are how redirection, a new tap, "
+                     "or ARP spoofing look from this host — verify them.")
+    lines.append("")
+
+    for c in changes:
+        lines.append(f"  {c.severity:6}  {c.category:9}  {c.message}")
+    return "\n".join(lines)
+
+
+def default_baseline_path(hostname: str) -> str:
+    """Where a posture baseline lives when the caller names no path.
+
+    Under XDG state (`~/.local/state/tid-semantiq/`), one file per host so a
+    cloned image that keeps the directory still diffs against its own
+    baseline rather than another box's."""
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", hostname or "host")
+    return os.path.join(base, "tid-semantiq", f"posture-{safe}.json")
